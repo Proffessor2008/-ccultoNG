@@ -1,12 +1,17 @@
 import base64
 import csv
 import hashlib
+import hmac
+import html
+import importlib.util
 import json
 import locale
 import math
 import mimetypes
 import os
 import platform
+import queue
+import re
 import secrets
 import shutil
 import socket
@@ -18,15 +23,17 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
 import webbrowser
+import zipfile
 import zlib
 from datetime import datetime
 from io import BytesIO
-from tkinter import ttk, filedialog, messagebox, scrolledtext
+from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 from typing import List, Tuple, Dict, Any, Optional
 
 import cv2
@@ -43,7 +50,7 @@ from PIL import Image
 from PIL import ImageTk
 from scipy import ndimage
 from scipy.fftpack import dct, idct
-from scipy.stats import binomtest, kurtosis, skew, normaltest
+from scipy.stats import binomtest, kurtosis, skew, normaltest, chi2 as chi2_distribution
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 matplotlib.use('TkAgg')
@@ -53,7 +60,7 @@ from matplotlib.figure import Figure
 # ───────────────────────────────────────────────
 # 🎨 ГЛОБАЛЬНЫЕ НАСТРОЙКИ (УЛУЧШЕННЫЕ)
 # ───────────────────────────────────────────────
-VERSION = "2.6.1"
+VERSION = "3.0.0"
 AUTHOR = "MustaNG"
 BUILD_DATE = time.strftime("%Y-%m-%d")
 
@@ -62,6 +69,47 @@ HEADER_SIZE_BITS = 32  # Размер заголовка (биты)
 PROGRESS_UPDATE_INTERVAL = 1000  # Частота обновления прогресса (биты)
 MIN_DATA_LEN = 8  # Минимальный размер данных (биты)
 MAX_DATA_LEN = 100 * 1024 * 1024 * 8  # Максимальный размер данных (100 МБ в битах)
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    """Записывает файл рядом с целью и подменяет её только после полной записи."""
+    target = os.path.abspath(path)
+    directory = os.path.dirname(target) or os.curdir
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".occultong-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+        os.replace(temp_path, target)
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+def _make_modal(dialog: tk.Toplevel, close_callback=None) -> None:
+    """Делает Toplevel модальным и закрываемым клавишей Escape/крестиком."""
+    close = close_callback or dialog.destroy
+
+    def on_escape(_event=None):
+        close()
+        return "break"
+
+    dialog.protocol("WM_DELETE_WINDOW", close)
+    dialog.bind("<Escape>", on_escape)
+    dialog.grab_set()
+    try:
+        dialog.focus_set()
+    except tk.TclError:
+        pass
+
 
 THEMES = {
     "Тёмная": {
@@ -1393,30 +1441,67 @@ class NotificationManager:
 # 🧩 КЛАСС РАСШИРЕНИЙ И ПЛАГИНОВ
 # ───────────────────────────────────────────────
 class PluginManager:
-    def __init__(self):
+    def __init__(self, plugin_dir: Optional[str] = None):
         self.plugins = {}
-        self.plugin_dir = "../plugins"
+        self.load_errors: Dict[str, str] = {}
+        if plugin_dir is None:
+            # Плагины — локальный код, исполняемый с правами пользователя.
+            # Храним их рядом с программой, а не относительно текущего каталога запуска.
+            app_dir = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+                       else os.path.dirname(os.path.abspath(__file__)))
+            plugin_dir = os.path.join(app_dir, "plugins")
+        self.plugin_dir = os.path.abspath(plugin_dir)
         self.load_plugins()
 
     def load_plugins(self):
         """Загружает плагины из директории"""
-        if not os.path.exists(self.plugin_dir):
-            os.makedirs(self.plugin_dir)
+        self.plugins.clear()
+        self.load_errors.clear()
+        try:
+            os.makedirs(self.plugin_dir, exist_ok=True)
+        except OSError as exc:
+            self.load_errors[self.plugin_dir] = str(exc)
             return
 
-        for filename in os.listdir(self.plugin_dir):
-            if filename.endswith(".py") and not filename.startswith("__"):
-                plugin_name = filename[:-3]
+        try:
+            with os.scandir(self.plugin_dir) as entries:
+                files = sorted((entry for entry in entries
+                                if entry.is_file(follow_symlinks=False)
+                                and entry.name.endswith(".py")
+                                and not entry.name.startswith("__")),
+                               key=lambda entry: entry.name)
+        except OSError as exc:
+            self.load_errors[self.plugin_dir] = str(exc)
+            return
+
+        for entry in files:
+                plugin_name = entry.name[:-3]
                 try:
-                    # Динамическая загрузка плагина
-                    spec = __import__(f"{self.plugin_dir}.{plugin_name}", fromlist=[plugin_name])
-                    if hasattr(spec, 'Plugin'):
-                        plugin_class = getattr(spec, 'Plugin')
+                    # __import__ не умеет импортировать путь к файлу; используем
+                    # стандартный загрузчик с уникальным именем модуля.
+                    module_name = f"_occultong_plugin_{plugin_name}"
+                    module_spec = importlib.util.spec_from_file_location(
+                        module_name, entry.path
+                    )
+                    if module_spec is None or module_spec.loader is None:
+                        raise ImportError("не удалось создать спецификацию модуля")
+                    module = importlib.util.module_from_spec(module_spec)
+                    sys.modules[module_name] = module
+                    try:
+                        module_spec.loader.exec_module(module)
+                    except Exception:
+                        sys.modules.pop(module_name, None)
+                        raise
+                    if hasattr(module, "Plugin"):
+                        plugin_class = module.Plugin
+                        if not callable(plugin_class):
+                            raise TypeError("Plugin должен быть классом")
                         plugin_instance = plugin_class()
                         self.plugins[plugin_name] = plugin_instance
                         print(f"Загружен плагин: {plugin_name}")
-                except Exception as e:
-                    print(f"Ошибка загрузки плагина {plugin_name}: {e}")
+                except Exception as exc:
+                    self.load_errors[plugin_name] = str(exc)
+                    print(f"Ошибка загрузки плагина {plugin_name}: {exc}")
 
     def get_plugins(self):
         """Возвращает список загруженных плагинов"""
@@ -1944,11 +2029,16 @@ class BatchProcessor:
         data = params.get('data')
         if data is None:
             raise ValueError("Данные для скрытия не указаны")
+        method = params.get('method', 'lsb')
+        password = params.get('password', '')
+        AdvancedStego._require_password(password)
 
         # Подготовка выходного пути
         output_dir = params.get('output_dir', os.path.dirname(container_path))
+        output_ext = '.wav' if container_path.lower().endswith('.wav') else (
+            '.jpg' if container_path.lower().endswith(('.jpg', '.jpeg')) and method == 'jpeg_dct' else '.png')
         output_name = params.get('output_name',
-                                 f"{os.path.splitext(os.path.basename(container_path))[0]}_stego.png")
+                                 f"{os.path.splitext(os.path.basename(container_path))[0]}_stego{output_ext}")
         output_path = os.path.join(output_dir, output_name)
 
         # Проверка перезаписи
@@ -1960,16 +2050,13 @@ class BatchProcessor:
                 counter += 1
 
         # Выполнение скрытия
-        method = params.get('method', 'lsb')
-        password = params.get('password', '')
-
         # Определяем правильный класс для обработки
         if container_path.lower().endswith('.wav'):
             # Аудио обработка
-            AudioStego.hide_lsb_wav(container_path, data, output_path)
+            AudioStego.hide_lsb_wav(container_path, data, password, output_path)
         elif container_path.lower().endswith(('.jpg', '.jpeg')) and method == 'jpeg_dct':
             # JPEG DCT обработка
-            JPEGStego.hide_dct(container_path, data, output_path)
+            JPEGStego.hide_dct(container_path, data, password, output_path)
         else:
             # Обычная обработка изображений
             ImageProcessor.hide_data(
@@ -2004,9 +2091,10 @@ class BatchProcessor:
 
         # Проверяем, является ли файл аудио
         ext = os.path.splitext(stego_path)[1].lower()
+        password = params.get('password', '')
         if ext == '.wav':
             # Для аудио файлов
-            extracted_data = AudioStego.extract_lsb_wav(stego_path)
+            extracted_data = AudioStego.extract_lsb_wav(stego_path, password)
         else:
             # Для изображений
             method = params.get('method')
@@ -2243,6 +2331,8 @@ class BatchProcessingUI:
         self.app = app
         self.batch_processor = BatchProcessor(app)
         self.processing = False  # Флаг текущей обработки
+        self._batch_thread = None
+        self._batch_cancel_event = threading.Event()
 
         # Переменные для вкладки скрытия
         self.selected_files = []
@@ -2324,16 +2414,13 @@ class BatchProcessingUI:
             lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         )
 
-        # Создаем окно на canvas
-        self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        # Создаем окно на canvas (ширина синхронизируется с окном)
+        self.app._register_scroll_area(self.canvas, self.scrollable_frame)
         self.canvas.configure(yscrollcommand=scrollbar.set)
 
         # Размещаем элементы
         self.canvas.pack(side="left", fill="both", expand=True, padx=(0, 5))
         scrollbar.pack(side="right", fill="y")
-
-        # Связываем колесо мыши
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
 
         # Создаем содержимое с оптимизированной компоновкой
         self.create_content()
@@ -3330,16 +3417,14 @@ class BatchProcessingUI:
     def stop_processing(self):
         """Останавливает обработку"""
         if self.processing:
+            self._batch_cancel_event.set()
             self.batch_processor.cancel_processing()
-            self.batch_status_label.config(text="⏹️ Обработка остановлена")
+            self.batch_status_label.config(text="⏹️ Остановка после текущего шага...")
             self.app.notification_manager.show_notification(
                 "Обработка была остановлена пользователем",
                 "info",
                 duration=3000
             )
-            # После остановки обработки нужно обновить состояние
-            self.processing = False
-            self.update_ui_state()
         else:
             messagebox.showinfo("Информация", "Обработка не выполняется")
 
@@ -3598,7 +3683,7 @@ class BatchProcessingUI:
         help_window.title("📚 Помощь по пакетной обработке")
         help_window.geometry("800x600")
         help_window.transient(self.app.root)
-        help_window.grab_set()
+        _make_modal(help_window)
 
         # Текст помощи с прокруткой
         text_frame = ttk.Frame(help_window)
@@ -3630,6 +3715,10 @@ class BatchProcessingUI:
         if self.total_files == 0:
             messagebox.showwarning("Ошибка", "Нет результатов для экспорта")
             return
+        batch_thread = getattr(self, "_batch_thread", None)
+        if batch_thread is not None and batch_thread.is_alive():
+            messagebox.showinfo("Информация", "Дождитесь завершения пакетной обработки перед экспортом.")
+            return
 
         file_path = filedialog.asksaveasfilename(
             title="Сохранить результаты",
@@ -3640,56 +3729,11 @@ class BatchProcessingUI:
 
         if file_path:
             try:
-                # Собираем данные для экспорта
-                export_data = {
-                    "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
-                    "operation_type": ["hide", "extract", "analyze"][
-                        self.batch_notebook.index(self.batch_notebook.select())],
-                    "total_files": self.total_files,
-                    "success_count": self.success_count,
-                    "fail_count": self.fail_count,
-                    "success_rate": (self.success_count / self.total_files * 100) if self.total_files > 0 else 0,
-                    "files": []
-                }
-
-                # Добавляем информацию о каждом файле
-                if self.batch_notebook.index(self.batch_notebook.select()) == 0:  # Скрытие
-                    for i, file in enumerate(self.selected_files):
-                        file_info = Utils.get_file_info(file)
-                        export_data["files"].append({
-                            "index": i + 1,
-                            "path": file,
-                            "filename": os.path.basename(file),
-                            "size": file_info.get("size", 0),
-                            "type": file_info.get("type", "unknown"),
-                            "status": "success" if i < self.success_count else "failed"
-                        })
-                elif self.batch_notebook.index(self.batch_notebook.select()) == 1:  # Извлечение
-                    for i, file in enumerate(self.selected_extract_files):
-                        file_info = Utils.get_file_info(file)
-                        export_data["files"].append({
-                            "index": i + 1,
-                            "path": file,
-                            "filename": os.path.basename(file),
-                            "size": file_info.get("size", 0),
-                            "type": file_info.get("type", "unknown"),
-                            "status": "success" if i < self.success_count else "failed"
-                        })
-                else:  # Анализ
-                    for i, file in enumerate(self.selected_analyze_files):
-                        file_info = Utils.get_file_info(file)
-                        export_data["files"].append({
-                            "index": i + 1,
-                            "path": file,
-                            "filename": os.path.basename(file),
-                            "size": file_info.get("size", 0),
-                            "type": file_info.get("type", "unknown"),
-                            "status": "success" if i < self.success_count else "failed"
-                        })
+                export_data = self._build_batch_export()
 
                 # Сохраняем файл
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, indent=2, ensure_ascii=False, default=str)
+                payload = json.dumps(export_data, indent=2, ensure_ascii=False, default=str).encode("utf-8")
+                _atomic_write_bytes(file_path, payload)
 
                 messagebox.showinfo("Успех", f"Результаты успешно экспортированы в файл:\n{file_path}")
                 self.app.last_save_dir = os.path.dirname(file_path)
@@ -3697,6 +3741,56 @@ class BatchProcessingUI:
 
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось экспортировать результаты:\n{str(e)}")
+
+    def _build_batch_export(self) -> dict:
+        """Снимок фактических результатов последнего запуска, независимо от активной вкладки."""
+        batch_processor = getattr(self, "batch_processor", None)
+        tasks = getattr(self, "_last_batch_tasks", None)
+        if not tasks and batch_processor is not None:
+            tasks = batch_processor.batch_queue
+        tasks = list(tasks or [])
+        operation_type = getattr(self, "_last_batch_operation", "")
+        status_map = {
+            "completed": "success", "failed": "failed", "cancelled": "cancelled",
+            "pending": "pending", "processing": "processing",
+        }
+        files = []
+        for index, task in enumerate(tasks, 1):
+            result = task.get("result") if isinstance(task.get("result"), dict) else {}
+            path = str(task.get("path", ""))
+            file_info = result.get("file_info") if isinstance(result.get("file_info"), dict) else {}
+            try:
+                size = os.path.getsize(path) if path and os.path.isfile(path) else 0
+            except OSError:
+                size = 0
+            files.append({
+                "index": index,
+                "path": path,
+                "filename": os.path.basename(path),
+                "size": size,
+                "type": file_info.get("type", ""),
+                "status": status_map.get(task.get("status"), "pending"),
+                "error": task.get("error") or result.get("error"),
+                "output": result.get("output"),
+                "method": result.get("method"),
+                "data_type": result.get("data_type"),
+                "has_stego": result.get("has_stego"),
+            })
+        success_count = sum(item["status"] == "success" for item in files)
+        fail_count = sum(item["status"] == "failed" for item in files)
+        processed_count = sum(item["status"] in ("success", "failed", "cancelled") for item in files)
+        return {
+            "timestamp": time.strftime('%Y-%m-%d %H:%M:%S'),
+            "operation_type": operation_type,
+            "total_files": len(files),
+            "processed_files": processed_count,
+            "success_count": success_count,
+            "fail_count": fail_count,
+            "cancelled_count": sum(item["status"] == "cancelled" for item in files),
+            "pending_count": sum(item["status"] == "pending" for item in files),
+            "success_rate": (success_count / processed_count * 100.0) if processed_count else 0.0,
+            "files": files,
+        }
 
     # Методы для обработки
     def start_batch_hide(self):
@@ -3840,75 +3934,135 @@ class BatchProcessingUI:
         self.process_batch()
 
     def process_batch(self):
-        """Обрабатывает очередь файлов и корректно обновляет UI"""
+        """Запускает пакетную операцию в фоне; Tk обновляется через очередь."""
+        if self._batch_thread is not None and self._batch_thread.is_alive():
+            messagebox.showinfo("Информация", "Пакетная обработка уже выполняется")
+            return
         try:
-            # Получаем текущую операцию
             current_tab = self.batch_notebook.index(self.batch_notebook.select())
             operation_type = ["hide", "extract", "analyze"][current_tab]
+        except (tk.TclError, IndexError, ValueError) as exc:
+            self.complete_batch_processing()
+            messagebox.showerror("Ошибка", f"Не удалось определить операцию: {exc}")
+            return
+        if hasattr(self, 'results_tree'):
+            self.results_tree.delete(*self.results_tree.get_children())
+        if not self.batch_processor.batch_queue:
+            self.complete_batch_processing()
+            return
+        self._last_batch_operation = operation_type
+        self._last_batch_tasks = list(self.batch_processor.batch_queue)
+        self._batch_cancel_event = threading.Event()
+        self.batch_processor.cancel_requested = False
+        self._batch_thread = threading.Thread(
+            target=self._run_batch_worker,
+            args=(operation_type, self._batch_cancel_event),
+            daemon=True,
+            name="occulto-batch"
+        )
+        self._batch_thread.start()
 
-            # Очищаем предыдущие результаты
-            if hasattr(self, 'results_tree'):
-                self.results_tree.delete(*self.results_tree.get_children())
+    def _batch_progress_ui(self, index, total, progress, message, success, fail, path):
+        """Выполняется в главном потоке: обновляет прогресс текущего файла."""
+        if self.app._closing:
+            return
+        progress = max(0.0, min(100.0, float(progress)))
+        self.batch_progress_var.set(((index + progress / 100.0) / max(1, total)) * 100.0)
+        status = f"Файл {index + 1} из {total}: {os.path.basename(path)}"
+        if message:
+            status += f" — {message}"
+        self.batch_status_label.config(text=status)
+        self.current_operation_label.config(text=f"Текущая операция: {status}")
+        self.stats_label.config(
+            text=f"Всего: {total} | Обработано: {success + fail} | Успешно: {success} | Ошибки: {fail}"
+        )
 
-            # Обработка каждого файла
-            for i, task in enumerate(self.batch_processor.batch_queue):
-                if self.batch_processor.cancel_requested:
+    def _batch_task_finished_ui(self, index, task, result, success, fail, operation_type):
+        """Выполняется в главном потоке после завершения файла."""
+        if self.app._closing:
+            return
+        self.success_count = success
+        self.fail_count = fail
+        self._batch_progress_ui(index, max(1, self.total_files), 100, "", success, fail, task['path'])
+        if operation_type == 'analyze' and hasattr(self, 'results_tree'):
+            self.add_analysis_result_to_table(index + 1, task['path'], result)
+        if not result.get('success'):
+            self.app.notification_manager.show_notification(
+                f"Ошибка обработки {os.path.basename(task['path'])}: {result.get('error', 'неизвестная ошибка')}",
+                "error", duration=3000
+            )
+
+    def _run_batch_worker(self, operation_type, cancel_event):
+        """Фоновый обработчик: никаких вызовов Tk, только очередь приложения."""
+        success = fail = 0
+        tasks = list(self.batch_processor.batch_queue)
+        self._last_batch_operation = operation_type
+        self._last_batch_tasks = tasks
+        total = len(tasks)
+        try:
+            for index, task in enumerate(tasks):
+                if cancel_event.is_set() or self.app._closing:
                     break
+                task['status'] = 'processing'
+                self.app._post_to_ui(self._batch_progress_ui, index, total, 0.0, "", success, fail, task['path'])
+
+                def report(value, message="", _index=index, _total=total, _task=task):
+                    if not cancel_event.is_set():
+                        self.app._post_to_ui(
+                            self._batch_progress_ui, _index, _total, value, message,
+                            success, fail, _task['path']
+                        )
 
                 try:
-                    # Обновляем прогресс
-                    progress = (i / self.total_files) * 100
-                    status = f"Обработка файла {i + 1} из {self.total_files}: {os.path.basename(task['path'])}"
-
-                    self.batch_progress_var.set(progress)
-                    self.batch_status_label.config(text=status)
-                    self.current_operation_label.config(text=f"Текущая операция: {status}")
-                    self.stats_label.config(
-                        text=f"Всего: {self.total_files} | Обработано: {i} | Успешно: {self.success_count} | Ошибки: {self.fail_count}")
-
-                    # Обновляем UI
-                    self.app.root.update_idletasks()
-
-                    # Обрабатываем задачу
                     if operation_type == 'hide':
-                        result = self.process_hide(task)
+                        result = self.process_hide(task, report, cancel_event)
                     elif operation_type == 'extract':
-                        result = self.process_extract(task)
+                        result = self.process_extract(task, report, cancel_event)
                     elif operation_type == 'analyze':
-                        result = self.process_analyze(task)
+                        result = self.process_analyze(task, cancel_event)
                     else:
                         raise ValueError(f"Неизвестная операция: {operation_type}")
+                except InterruptedError:
+                    task['status'] = 'cancelled'
+                    break
+                except Exception as exc:
+                    result = {'success': False, 'error': str(exc), 'operation': operation_type}
 
-                    # Обновляем статистику
-                    if result['success']:
-                        self.success_count += 1
-                    else:
-                        self.fail_count += 1
+                if cancel_event.is_set() and not result.get('success'):
+                    task['status'] = 'cancelled'
+                    break
+                if result.get('success'):
+                    success += 1
+                    task['status'] = 'completed'
+                else:
+                    fail += 1
+                    task['status'] = 'failed'
+                task['result'] = result
+                task['error'] = result.get('error')
+                self.batch_processor.results.append(result)
+                self.batch_processor.current_index = index + 1
+                self.app._post_to_ui(
+                    self._batch_task_finished_ui, index, task, result, success, fail, operation_type
+                )
+        finally:
+            cancelled = cancel_event.is_set() or self.app._closing
+            self.app._post_to_ui(self._finish_batch_ui, operation_type, success, fail, cancelled)
 
-                    # Добавляем результат в таблицу анализа
-                    if operation_type == 'analyze' and hasattr(self, 'results_tree'):
-                        self.add_analysis_result_to_table(i + 1, task['path'], result)
+    def _finish_batch_ui(self, operation_type, success, fail, cancelled):
+        if self.app._closing:
+            return
+        self.success_count = success
+        self.fail_count = fail
+        self.complete_batch_processing()
+        self.show_final_results(operation_type, cancelled)
 
-                except Exception as e:
-                    self.fail_count += 1
-                    error_msg = f"Ошибка обработки {os.path.basename(task['path'])}: {str(e)}"
-                    self.app.notification_manager.show_notification(error_msg, "error", duration=3000)
-
-            # Завершение обработки
-            self.complete_batch_processing()
-            self.show_final_results(operation_type)
-
-        except Exception as e:
-            error_msg = f"Критическая ошибка при обработке: {str(e)}"
-            self.batch_status_label.config(text="❌ Критическая ошибка")
-            self.app.notification_manager.show_notification(error_msg, "error", duration=5000)
-            self.complete_batch_processing()
-
-    def show_final_results(self, operation_type):
+    def show_final_results(self, operation_type, cancelled=False):
         """Показывает финальные результаты обработки"""
+        done = self.success_count + self.fail_count
         message = (
-            f"Пакетная операция завершена!\n"
+            ("Пакетная операция остановлена пользователем.\n" if cancelled else "Пакетная операция завершена!\n") +
             f"Всего файлов: {self.total_files}\n"
+            f"Обработано файлов: {done}\n"
             f"Успешно: {self.success_count}\n"
             f"С ошибками: {self.fail_count}\n"
             f"Процент успеха: {(self.success_count / self.total_files * 100) if self.total_files > 0 else 0:.1f}%"
@@ -3919,6 +4073,7 @@ class BatchProcessingUI:
 
         # Обновляем статус
         status_text = (
+            "⏹️ Обработка остановлена" if cancelled else
             "✅ Обработка успешно завершена" if self.fail_count == 0 else
             "⚠️ Обработка завершена с предупреждениями" if self.success_count > 0 else
             "❌ Обработка завершена с ошибками"
@@ -3928,7 +4083,7 @@ class BatchProcessingUI:
         self.batch_status_label.config(text=status_text)
         self.current_operation_label.config(text="Текущая операция: нет")
         self.stats_label.config(
-            text=f"Всего: {self.total_files} | Обработано: {self.total_files} | Успешно: {self.success_count} | Ошибки: {self.fail_count}")
+            text=f"Всего: {self.total_files} | Обработано: {done} | Успешно: {self.success_count} | Ошибки: {self.fail_count}")
 
         # Показываем уведомление
         self.app.notification_manager.show_notification(
@@ -3938,7 +4093,7 @@ class BatchProcessingUI:
         )
 
     # Остальные методы обработки (process_hide, process_extract, process_analyze) остаются без изменений
-    def process_hide(self, task):
+    def process_hide(self, task, progress_callback=None, cancel_event=None):
         """Обрабатывает операцию скрытия"""
         container_path = task['path']
         output_dir = task['params'].get('output_dir', os.path.dirname(container_path))
@@ -3949,6 +4104,8 @@ class BatchProcessingUI:
         compression_level = task['params'].get('compression_level', 9)
 
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем")
             # Проверка существования файла
             if not os.path.exists(container_path):
                 raise FileNotFoundError(f"Файл не найден: {container_path}")
@@ -3976,10 +4133,16 @@ class BatchProcessingUI:
 
             if ext == '.wav':
                 # Аудио обработка
-                AudioStego.hide_lsb_wav(container_path, data, output_path)
+                AudioStego.hide_lsb_wav(
+                    container_path, data, password, output_path,
+                    progress_callback, cancel_event
+                )
             elif ext in ['.jpg', '.jpeg'] and method == 'jpeg_dct':
                 # JPEG DCT обработка
-                JPEGStego.hide_dct(container_path, data, output_path)
+                JPEGStego.hide_dct(
+                    container_path, data, password, output_path,
+                    progress_callback=progress_callback, cancel_event=cancel_event
+                )
             else:
                 # Обычная обработка изображений
                 ImageProcessor.hide_data(
@@ -3988,7 +4151,9 @@ class BatchProcessingUI:
                     password,
                     output_path,
                     method=method,
-                    compression_level=compression_level
+                    compression_level=compression_level,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event
                 )
 
             # Возвращаем результат
@@ -4001,6 +4166,8 @@ class BatchProcessingUI:
                 'size': os.path.getsize(output_path) if os.path.exists(output_path) else 0
             }
 
+        except InterruptedError:
+            raise
         except Exception as e:
             return {
                 'success': False,
@@ -4009,12 +4176,14 @@ class BatchProcessingUI:
                 'operation': 'hide'
             }
 
-    def process_extract(self, task):
+    def process_extract(self, task, progress_callback=None, cancel_event=None):
         """Обрабатывает операцию извлечения"""
         stego_path = task['path']
         params = task['params']
 
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем")
             # Проверка существования файла
             if not os.path.exists(stego_path):
                 raise FileNotFoundError(f"Файл не найден: {stego_path}")
@@ -4029,14 +4198,16 @@ class BatchProcessingUI:
 
             # Проверяем, является ли файл аудио
             ext = os.path.splitext(stego_path)[1].lower()
+            password = params.get('password', '')
 
             if ext == '.wav':
                 # Для аудио файлов
-                extracted_data = AudioStego.extract_lsb_wav(stego_path)
+                extracted_data = AudioStego.extract_lsb_wav(
+                    stego_path, password, progress_callback, cancel_event
+                )
             else:
                 # Для изображений
                 method = params.get('method')
-                password = params.get('password', '')
 
                 try:
                     # Пробуем извлечь данные
@@ -4044,19 +4215,33 @@ class BatchProcessingUI:
                         extracted_data = ImageProcessor.extract_data(
                             stego_path,
                             password,
-                            method
+                            method,
+                            progress_callback,
+                            cancel_event
                         )
                     else:
                         # Автоопределение метода
-                        extracted_data = ImageProcessor.extract_data(stego_path, password)
+                        extracted_data = ImageProcessor.extract_data(
+                            stego_path, password,
+                            progress_callback=progress_callback,
+                            cancel_event=cancel_event
+                        )
+                except InterruptedError:
+                    raise
                 except Exception as e:
                     # Если не получилось, пробуем другие методы
                     methods_to_try = ["lsb", "noise", "aelsb", "hill"]
                     for m in methods_to_try:
                         try:
-                            extracted_data = ImageProcessor.extract_data(stego_path, password, m)
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("Операция отменена пользователем")
+                            extracted_data = ImageProcessor.extract_data(
+                                stego_path, password, m, progress_callback, cancel_event
+                            )
                             method = m  # Запоминаем успешный метод
                             break
+                        except InterruptedError:
+                            raise
                         except Exception:
                             continue
                     else:
@@ -4091,8 +4276,9 @@ class BatchProcessingUI:
 
             # Сохранение данных если нужно
             if params.get('auto_save', True):
-                with open(output_path, 'wb') as f:
-                    f.write(extracted_data)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Операция отменена пользователем")
+                _atomic_write_bytes(output_path, extracted_data)
 
             # Анализ данных
             data_info = self.analyze_extracted_data(extracted_data)
@@ -4109,6 +4295,8 @@ class BatchProcessingUI:
                 'method': method or "auto"
             }
 
+        except InterruptedError:
+            raise
         except Exception as e:
             return {
                 'success': False,
@@ -4117,11 +4305,13 @@ class BatchProcessingUI:
                 'operation': 'extract'
             }
 
-    def process_analyze(self, task):
+    def process_analyze(self, task, cancel_event=None):
         """Обрабатывает операцию анализа"""
         file_path = task['path']
 
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем")
             # Проверка существования файла
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"Файл не найден: {file_path}")
@@ -4134,33 +4324,21 @@ class BatchProcessingUI:
             stego_info = None
             detected_method = "не определен"
 
-            try:
-                # Пробуем извлечь данные разными методами
-                methods_to_try = ["lsb", "noise", "aelsb", "hill", "audio_lsb"]
-                for method in methods_to_try:
-                    try:
-                        if method == "audio_lsb" and not file_path.lower().endswith('.wav'):
-                            continue
-
-                        test_data = None
-                        if method == "audio_lsb":
-                            test_data = AudioStego.extract_lsb_wav(file_path)
-                        else:
-                            test_data = ImageProcessor.extract_data(file_path, '', method)
-
-                        if test_data and len(test_data) > 0:
-                            has_stego = True
-                            detected_method = method
-                            stego_info = {
-                                'size': len(test_data),
-                                'method': method,
-                                'data_type': self.guess_data_type(test_data[:100])
-                            }
-                            break
-                    except Exception:
-                        continue
-            except Exception as e:
-                pass  # Продолжаем анализ даже если не удалось определить скрытые данные
+            # Без пароля можно безопасно проверить только незашифрованный
+            # заголовок LSB/WAV. Шифртекст и ключевые методы (noise/AELSB/HILL)
+            # нельзя расшифровать или надёжно опознать без ключа.
+            if file_path.lower().endswith('.wav'):
+                detected_size = AudioStego.inspect_lsb_wav(file_path)
+                if detected_size is not None:
+                    has_stego = True
+                    detected_method = "audio_lsb"
+                    stego_info = {'size': detected_size, 'method': "audio_lsb", 'data_type': 'encrypted'}
+            elif file_info.get('type') == 'image':
+                detected_size = AdvancedStego.inspect_lsb(file_path)
+                if detected_size is not None:
+                    has_stego = True
+                    detected_method = "lsb"
+                    stego_info = {'size': detected_size, 'method': "lsb", 'data_type': 'encrypted'}
 
             # Проверяем вместимость
             capacity_info = {}
@@ -4186,6 +4364,8 @@ class BatchProcessingUI:
                 'operation': 'analyze'
             }
 
+        except InterruptedError:
+            raise
         except Exception as e:
             return {
                 'success': False,
@@ -4359,12 +4539,12 @@ class EncryptionManager:
             "aes_256_cbc": {
                 "name": "AES-256 CBC (Advanced Encryption Standard - Cipher Block Chaining)",
                 "description": "Классический режим блочного шифрования. Каждый блок открытого текста перед шифрованием объединяется по XOR с предыдущим блоком шифротекста. Первый блок объединяется с вектором инициализации (IV). Требует выравнивания данных до границы блока (padding).",
-                "security": "Высокая криптографическая стойкость самого шифра, но режим уязвим к атакам типа Padding Oracle при неправильной реализации обработки ошибок расшифровки.",
+                "security": "Высокая криптографическая стойкость шифра. Новые контейнеры дополнительно защищены Encrypt-then-MAC (HMAC-SHA256): модификация шифротекста или метаданных обнаруживается до расшифрования. Неаутентифицированные записи v1 принимаются только с явным allow_legacy=True.",
                 "use_cases": "Шифрование дисков (например, LUKS), устаревшие протоколы TLS, шифрование файлов в оффлайн-режиме при наличии отдельной MAC.",
-                "limitations": "Отсутствие встроенной аутентификации целостности данных. Требует генерации криптографически стойкого случайного IV для каждого сообщения. Последовательное шифрование (не поддерживает параллелизм).",
+                "limitations": "Встроенной AEAD-аутентификации нет; приложение добавляет отдельный HMAC-SHA256 (Encrypt-then-MAC). Требует уникального случайного IV для каждого сообщения. Последовательное шифрование (не поддерживает параллелизм).",
                 "key_derivation": "PBKDF2-HMAC-SHA256 (минимум 600 000 итераций по рекомендации OWASP 2023 для защиты от перебора паролей).",
                 "iv_size": "16 байт (128 бит). Должен быть уникальным и непредсказуемым для каждого сообщения с одним ключом.",
-                "authentication": "Отсутствует. Критически необходимо использовать совместно с HMAC-SHA256 (Encrypt-then-MAC) для защиты от модификации.",
+                "authentication": "Для новых контейнеров — HMAC-SHA256 (Encrypt-then-MAC) с отдельным производным ключом; проверяются algorithm, salt, IV и ciphertext. У исторических записей v1 MAC отсутствует, они требуют явного allow_legacy=True.",
                 "performance": "Высокая скорость на процессорах с инструкциями AES-NI. Дешифрование нельзя распараллелить, шифрование - можно."
             },
             "aes_256_gcm": {
@@ -4381,23 +4561,23 @@ class EncryptionManager:
             "aes_256_ctr": {
                 "name": "AES-256 CTR (Counter Mode)",
                 "description": "Режим шифрования, преобразующий блочный шифр в потоковый. Шифруется последовательность счётчиков, результат XORится с открытым текстом. Не требует padding.",
-                "security": "Высокая при условии абсолютной уникальности пары (Key, Nonce). Эквивалентна одноразовому блокноту при правильном использовании.",
+                "security": "Высокая при условии абсолютной уникальности пары (Key, Nonce). Новые контейнеры дополнительно защищены Encrypt-then-MAC (HMAC-SHA256), поэтому изменение nonce, счётчика или шифротекста обнаруживается до расшифрования.",
                 "use_cases": "Шифрование потоковых данных, дисковое шифрование, ситуации, требующие произвольного доступа к зашифрованным данным (random access).",
-                "limitations": "Не обеспечивает аутентификацию целостности. Критически важно гарантировать уникальность nonce. Переполнение счётчика недопустимо.",
+                "limitations": "Встроенной аутентификации нет; приложение добавляет HMAC-SHA256 (Encrypt-then-MAC). Критически важно гарантировать уникальность nonce; переполнение счётчика недопустимо.",
                 "key_derivation": "PBKDF2-HMAC-SHA256 (600 000 итераций).",
                 "iv_size": "16 байт (128 бит). Обычно структурируется как 12 байт nonce + 4 байт счётчика или 8 байт nonce + 8 байт счётчика.",
-                "authentication": "Отсутствует. Необходимо комбинировать с HMAC (например, AES-CTR + HMAC-SHA256) или использовать поверх защищённого канала.",
+                "authentication": "Для новых контейнеров — AES-CTR + HMAC-SHA256 по схеме Encrypt-then-MAC (отдельный производный ключ); проверяются algorithm, salt, nonce, initial_counter и ciphertext. Legacy v1 без MAC требуют allow_legacy=True.",
                 "performance": "Максимальная среди режимов AES. Поддерживает полный параллелизм как при шифровании, так и при дешифровании. Не требует операции расшифрования блока для дешифрования потока."
             },
             "aes_256_ofb": {
                 "name": "AES-256 OFB (Output Feedback Mode)",
                 "description": "Режим обратной связи по выходу. Выход шифра подаётся на вход следующего этапа шифрования, создавая ключевой поток. Похож на потоковый шифр.",
-                "security": "Средняя/Устаревшая. Не обеспечивает целостности. Уязвим к атакам битового переворота (bit-flipping): изменение бита в шифротексте меняет соответствующий бит в открытом тексте.",
+                "security": "Средняя/устаревшая для новых систем; сам потоковый режим не аутентифицирует данные. Приложение добавляет Encrypt-then-MAC (HMAC-SHA256), поэтому битовое изменение шифротекста или метаданных обнаруживается до расшифрования.",
                 "use_cases": "Устаревшие системы, среды с высоким уровнем шумов в канале связи (ошибки не распространяются на следующие блоки).",
-                "limitations": "Не рекомендуется для новых систем. Требует уникального IV. Потеря синхронизации потока требует перезапуска сессии.",
+                "limitations": "Не рекомендуется для новых систем; для совместимости оставлен с обязательным Encrypt-then-MAC для новых контейнеров. Требует уникального IV. Потеря синхронизации потока требует перезапуска сессии.",
                 "key_derivation": "PBKDF2-HMAC-SHA256 (600 000 итераций).",
                 "iv_size": "16 байт (128 бит). Должен быть уникальным для каждого сообщения.",
-                "authentication": "Отсутствует. Данные могут быть модифицированы злоумышленником без знания ключа.",
+                "authentication": "Для новых контейнеров — AES-OFB + HMAC-SHA256 (Encrypt-then-MAC, отдельный производный ключ); проверяются algorithm, salt, IV и ciphertext. Legacy v1 без MAC требуют allow_legacy=True.",
                 "performance": "Хорошая. Генерация ключевого потока не зависит от открытого текста, но процесс последовательный (нельзя параллелить)."
             },
             "chacha20_poly1305": {
@@ -4414,12 +4594,12 @@ class EncryptionManager:
             "chacha20": {
                 "name": "ChaCha20 (Standalone)",
                 "description": "Потоковый шифр, разработанный Дэниелом Бернштейном. Используется только для конфиденциальности без встроенной проверки целостности.",
-                "security": "Высокая криптографическая стойкость потока, но отсутствие аутентификации делает данные уязвимыми к модификации.",
+                "security": "Высокая криптографическая стойкость потока. Новые контейнеры дополнительно защищены Encrypt-then-MAC (HMAC-SHA256): модификация nonce, salt или шифротекста обнаруживается до расшифрования.",
                 "use_cases": "Внутренние компоненты протоколов, где аутентификация вынесена наружу, или легаси-системы.",
-                "limitations": "Требует внешней схемы аутентификации (например, HMAC). Не рекомендуется использовать отдельно в новых проектах.",
+                "limitations": "Встроенной AEAD-аутентификации нет; приложение добавляет отдельный HMAC-SHA256 (Encrypt-then-MAC). Требует уникального nonce; для исторических записей v1 без MAC требуется allow_legacy=True.",
                 "key_derivation": "PBKDF2-HMAC-SHA256 (600 000 итераций).",
                 "nonce_size": "12 байт (96 бит) по стандарту RFC 8439. (В оригинальной спецификации могло использоваться 8 байт, но современный стандарт - 12 байт).",
-                "authentication": "Отсутствует. Необходимо применять конструктив Encrypt-then-MAC.",
+                "authentication": "Для новых контейнеров — ChaCha20 + HMAC-SHA256 (Encrypt-then-MAC, отдельный производный ключ); проверяются algorithm, salt, nonce и ciphertext. Legacy v1 без MAC требуют allow_legacy=True.",
                 "performance": "Очень высокая. Эффективен на широком спектре архитектур, включая мобильные процессоры."
             },
             "xor": {
@@ -4469,6 +4649,65 @@ class EncryptionManager:
         )
         return key
 
+    # ── Аутентификация режимов без встроенного AEAD ──────────────────────
+    # SHA-256(шифротекст) не является MAC: его может пересчитать любой.
+    # Новые контейнеры подписываются отдельным ключом (Encrypt-then-MAC),
+    # а старые v1.0 по-прежнему читаются для обратной совместимости.
+    @staticmethod
+    def _etm_tag(data: Dict[str, Any], encryption_key: bytes, fields: Tuple[str, ...]) -> bytes:
+        """HMAC-SHA256 канонического представления метаданных и шифротекста."""
+        mac_key = hmac.new(
+            encryption_key,
+            b"occultong-etm-key-v2:" + data["algorithm"].encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        chunks = []
+        for part in ("occultong-etm-v2", data["algorithm"], data["salt"],
+                     *[data[name] for name in fields], data["ciphertext"]):
+            if isinstance(part, int):
+                part = part.to_bytes(8, "big", signed=False)
+            elif isinstance(part, str):
+                part = part.encode("utf-8")
+            if not isinstance(part, (bytes, bytearray)):
+                raise ValueError("Некорректный тип метаданных для аутентификации")
+            part = bytes(part)
+            chunks.append(len(part).to_bytes(8, "big") + part)
+        return hmac.new(mac_key, b"".join(chunks), hashlib.sha256).digest()
+
+    @staticmethod
+    def _sign_etm(data: Dict[str, Any], encryption_key: bytes, fields: Tuple[str, ...]) -> Dict[str, Any]:
+        # checksum остаётся для совместимости с читателями v1, но НЕ является
+        # доказательством подлинности; проверяется только ключевой HMAC (mac).
+        data["mac"] = EncryptionManager._etm_tag(data, encryption_key, fields)
+        data["version"] = "2.0"
+        data["integrity"] = "hmac-sha256"
+        return data
+
+    @staticmethod
+    def _verify_etm(data: Dict[str, Any], encryption_key: bytes, fields: Tuple[str, ...],
+                    allow_legacy: bool = False) -> None:
+        version = data.get("version", "1.0")
+        if version == "2.0":
+            if data.get("integrity") != "hmac-sha256" or not isinstance(data.get("mac"), (bytes, bytearray)):
+                raise ValueError("Повреждены метаданные аутентификации")
+            try:
+                expected = EncryptionManager._etm_tag(data, encryption_key, fields)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Повреждены метаданные аутентификации")
+            if not secrets.compare_digest(expected, bytes(data["mac"])):
+                raise ValueError("Ошибка аутентификации: данные или пароль неверны")
+        elif version == "1.0" and allow_legacy:
+            # Явно запрошенное чтение неаутентифицированных файлов v1.
+            checksum = data.get("checksum")
+            if not isinstance(checksum, (bytes, bytearray)) or not secrets.compare_digest(
+                    hashlib.sha256(data["ciphertext"]).digest(), bytes(checksum)):
+                raise ValueError("Данные повреждены (контрольная сумма не совпадает)")
+        else:
+            raise ValueError(
+                "Контейнер не содержит обязательной HMAC-аутентификации (v2); "
+                "небезопасный формат v1 не принимается автоматически"
+            )
+
     @staticmethod
     def encrypt_aes_cbc(data: bytes, password: str) -> Dict[str, Any]:
         """Шифрование с использованием AES-256 в режиме CBC (реализация на PyCryptodome)"""
@@ -4492,7 +4731,7 @@ class EncryptionManager:
         # Контрольная сумма для проверки целостности (идентично оригиналу)
         checksum = hashlib.sha256(ciphertext).digest()
 
-        return {
+        result = {
             'ciphertext': ciphertext,
             'salt': salt,
             'iv': iv,
@@ -4500,11 +4739,13 @@ class EncryptionManager:
             'algorithm': 'aes_256_cbc',
             'version': '1.0'
         }
+        return EncryptionManager._sign_etm(result, key, ("iv",))
 
     @staticmethod
-    def decrypt_aes_cbc(encrypted_data: Dict[str, Any], password: str) -> bytes:
+    def decrypt_aes_cbc(encrypted_data: Dict[str, Any], password: str,
+                        allow_legacy: bool = False) -> bytes:
         """Дешифрование AES-256 CBC с проверкой целостности (реализация на PyCryptodome)"""
-        required_keys = ['ciphertext', 'salt', 'iv', 'checksum', 'algorithm']
+        required_keys = ['ciphertext', 'salt', 'iv', 'algorithm']
         if not all(key in encrypted_data for key in required_keys):
             raise ValueError("Неполные или поврежденные зашифрованные данные")
         if encrypted_data['algorithm'] != 'aes_256_cbc':
@@ -4513,10 +4754,7 @@ class EncryptionManager:
         # Восстановление ключа (идентично оригиналу)
         key = EncryptionManager._derive_key(password, encrypted_data['salt'], "aes_256")
 
-        # Проверка целостности (идентично оригиналу)
-        actual_checksum = hashlib.sha256(encrypted_data['ciphertext']).digest()
-        if not secrets.compare_digest(actual_checksum, encrypted_data['checksum']):
-            raise ValueError("Данные повреждены (контрольная сумма не совпадает)")
+        EncryptionManager._verify_etm(encrypted_data, key, ("iv",), allow_legacy=allow_legacy)
 
         # Дешифрование
         cipher = AES.new(key, AES.MODE_CBC, encrypted_data['iv'])
@@ -4597,7 +4835,7 @@ class EncryptionManager:
         # Контрольная сумма для проверки целостности (идентично оригиналу)
         checksum = hashlib.sha256(ciphertext).digest()
 
-        return {
+        result = {
             'ciphertext': ciphertext,
             'salt': salt,
             'nonce': nonce,  # 8 байт
@@ -4606,11 +4844,13 @@ class EncryptionManager:
             'algorithm': 'aes_256_ctr',
             'version': '1.0'
         }
+        return EncryptionManager._sign_etm(result, key, ("nonce", "initial_counter"))
 
     @staticmethod
-    def decrypt_aes_ctr(encrypted_data: Dict[str, Any], password: str) -> bytes:
+    def decrypt_aes_ctr(encrypted_data: Dict[str, Any], password: str,
+                        allow_legacy: bool = False) -> bytes:
         """Дешифрование AES-256 CTR с проверкой целостности (исправленная реализация)"""
-        required_keys = ['ciphertext', 'salt', 'nonce', 'initial_counter', 'checksum', 'algorithm']
+        required_keys = ['ciphertext', 'salt', 'nonce', 'initial_counter', 'algorithm']
         if not all(key in encrypted_data for key in required_keys):
             raise ValueError("Неполные или поврежденные зашифрованные данные")
         if encrypted_data['algorithm'] != 'aes_256_ctr':
@@ -4619,10 +4859,9 @@ class EncryptionManager:
         # Восстановление ключа (идентично оригиналу)
         key = EncryptionManager._derive_key(password, encrypted_data['salt'], "aes_256")
 
-        # Проверка целостности (идентично оригиналу)
-        actual_checksum = hashlib.sha256(encrypted_data['ciphertext']).digest()
-        if not secrets.compare_digest(actual_checksum, encrypted_data['checksum']):
-            raise ValueError("Данные повреждены (контрольная сумма не совпадает)")
+        EncryptionManager._verify_etm(
+            encrypted_data, key, ("nonce", "initial_counter"), allow_legacy=allow_legacy
+        )
 
         # Дешифрование
         # Важно: initial_counter должен быть целым числом (а не байтами)
@@ -4655,7 +4894,7 @@ class EncryptionManager:
         # Контрольная сумма (идентично оригиналу)
         checksum = hashlib.sha256(ciphertext).digest()
 
-        return {
+        result = {
             'ciphertext': ciphertext,
             'salt': salt,
             'iv': iv,
@@ -4663,11 +4902,13 @@ class EncryptionManager:
             'algorithm': 'aes_256_ofb',
             'version': '1.0'
         }
+        return EncryptionManager._sign_etm(result, key, ("iv",))
 
     @staticmethod
-    def decrypt_aes_ofb(encrypted_data: Dict[str, Any], password: str) -> bytes:
+    def decrypt_aes_ofb(encrypted_data: Dict[str, Any], password: str,
+                        allow_legacy: bool = False) -> bytes:
         """Дешифрование AES-256 OFB с проверкой целостности (реализация на PyCryptodome)"""
-        required_keys = ['ciphertext', 'salt', 'iv', 'checksum', 'algorithm']
+        required_keys = ['ciphertext', 'salt', 'iv', 'algorithm']
         if not all(key in encrypted_data for key in required_keys):
             raise ValueError("Неполные или поврежденные зашифрованные данные")
         if encrypted_data['algorithm'] != 'aes_256_ofb':
@@ -4676,10 +4917,7 @@ class EncryptionManager:
         # Восстановление ключа (идентично оригиналу)
         key = EncryptionManager._derive_key(password, encrypted_data['salt'], "aes_256")
 
-        # Проверка целостности (идентично оригиналу)
-        actual_checksum = hashlib.sha256(encrypted_data['ciphertext']).digest()
-        if not secrets.compare_digest(actual_checksum, encrypted_data['checksum']):
-            raise ValueError("Данные повреждены (контрольная сумма не совпадает)")
+        EncryptionManager._verify_etm(encrypted_data, key, ("iv",), allow_legacy=allow_legacy)
 
         # Дешифрование
         cipher = AES.new(key, AES.MODE_OFB, encrypted_data['iv'])
@@ -4707,7 +4945,7 @@ class EncryptionManager:
         # Контрольная сумма (идентично оригиналу)
         checksum = hashlib.sha256(ciphertext).digest()
 
-        return {
+        result = {
             'ciphertext': ciphertext,
             'salt': salt,
             'nonce': nonce,
@@ -4715,11 +4953,13 @@ class EncryptionManager:
             'algorithm': 'chacha20',
             'version': '1.0'
         }
+        return EncryptionManager._sign_etm(result, key, ("nonce",))
 
     @staticmethod
-    def decrypt_chacha20(encrypted_data: Dict[str, Any], password: str) -> bytes:
+    def decrypt_chacha20(encrypted_data: Dict[str, Any], password: str,
+                         allow_legacy: bool = False) -> bytes:
         """Дешифрование ChaCha20 с проверкой целостности (исправленная реализация)"""
-        required_keys = ['ciphertext', 'salt', 'nonce', 'checksum', 'algorithm']
+        required_keys = ['ciphertext', 'salt', 'nonce', 'algorithm']
         if not all(key in encrypted_data for key in required_keys):
             raise ValueError("Неполные или поврежденные зашифрованные данные")
         if encrypted_data['algorithm'] != 'chacha20':
@@ -4728,10 +4968,7 @@ class EncryptionManager:
         # Восстановление ключа (идентично оригиналу)
         key = EncryptionManager._derive_key(password, encrypted_data['salt'], "chacha20")
 
-        # Проверка целостности (идентично оригиналу)
-        actual_checksum = hashlib.sha256(encrypted_data['ciphertext']).digest()
-        if not secrets.compare_digest(actual_checksum, encrypted_data['checksum']):
-            raise ValueError("Данные повреждены (контрольная сумма не совпадает)")
+        EncryptionManager._verify_etm(encrypted_data, key, ("nonce",), allow_legacy=allow_legacy)
 
         # Дешифрование
         cipher = ChaCha20.new(key=key, nonce=encrypted_data['nonce'])
@@ -4822,6 +5059,8 @@ class EncryptionManager:
             raise ValueError(f"Несовместимый алгоритм: {encrypted_data['algorithm']}")
 
         data = encrypted_data['ciphertext']
+        if not isinstance(encrypted_data['key'], str) or not encrypted_data['key']:
+            raise ValueError("Ключ XOR не может быть пустым")
         key = encrypted_data['key'].encode('utf-8')
 
         # Повторяем ключ для соответствия длине данных
@@ -4850,7 +5089,7 @@ class EncryptionManager:
         if encrypted_data['algorithm'] != 'base64':
             raise ValueError(f"Несовместимый алгоритм: {encrypted_data['algorithm']}")
         try:
-            decoded = base64.b64decode(encrypted_data['encoded'])
+            decoded = base64.b64decode(encrypted_data['encoded'], validate=True)
             return decoded
         except Exception as e:
             raise ValueError(f"Ошибка декодирования Base64: {str(e)}")
@@ -4861,7 +5100,7 @@ class EncryptionManager:
         serializable = {}
         # Обработка бинарных данных
         for key, value in encrypted_data.items():
-            if isinstance(value, bytes):
+            if isinstance(value, (bytes, bytearray)):
                 serializable[key] = base64.b64encode(value).decode('utf-8')
             else:
                 serializable[key] = value
@@ -4882,7 +5121,8 @@ class EncryptionManager:
             raise ValueError("Неподдерживаемый формат зашифрованных данных")
         # Восстановление бинарных данных
         deserialized = {}
-        binary_keys = ['ciphertext', 'salt', 'iv', 'tag', 'nonce', 'checksum', 'initial_counter', 'encoded', 'aad']
+        binary_keys = ['ciphertext', 'salt', 'iv', 'tag', 'nonce', 'checksum', 'initial_counter', 'encoded', 'aad',
+                       'mac']
         for key, value in data.items():
             if key in binary_keys and isinstance(value, str):
                 try:
@@ -4923,6 +5163,13 @@ class EncryptionManager:
     def identify_data_type(data: bytes) -> Dict[str, Any]:
         """Определяет тип данных с расширенной информацией (без изменений)"""
         # Попытка декодировать как UTF-8
+        if not data:
+            return {
+                'type': 'text',
+                'encoding': 'utf-8',
+                'preview': '',
+                'is_text': True
+            }
         try:
             decoded = data.decode('utf-8')
             # Проверка, что большая часть данных - текст
@@ -4941,16 +5188,16 @@ class EncryptionManager:
         try:
             from PIL import Image
             import io
-            img = Image.open(io.BytesIO(data))
-            return {
-                'type': 'image',
-                'format': img.format,
-                'dimensions': f"{img.width}x{img.height}",
-                'mode': img.mode,
-                'size': len(data),
-                'is_text': False
-            }
-        except:
+            with Image.open(io.BytesIO(data)) as img:
+                return {
+                    'type': 'image',
+                    'format': img.format,
+                    'dimensions': f"{img.width}x{img.height}",
+                    'mode': img.mode,
+                    'size': len(data),
+                    'is_text': False
+                }
+        except Exception:
             pass
 
         # Проверка на аудио
@@ -4958,16 +5205,17 @@ class EncryptionManager:
             import wave
             import io
             with wave.open(io.BytesIO(data), 'rb') as wav:
+                frame_rate = wav.getframerate()
                 return {
                     'type': 'audio',
                     'channels': wav.getnchannels(),
-                    'sample_rate': wav.getframerate(),
+                    'sample_rate': frame_rate,
                     'frames': wav.getnframes(),
-                    'duration': f"{wav.getnframes() / wav.getframerate():.2f} sec",
+                    'duration': f"{wav.getnframes() / frame_rate:.2f} sec" if frame_rate > 0 else "н/д",
                     'size': len(data),
                     'is_text': False
                 }
-        except:
+        except Exception:
             pass
 
         # Проверка на архив
@@ -5030,12 +5278,17 @@ class FileAnalyzer:
         for i in range(blocks_h):
             for j in range(blocks_w):
                 block = gray[i * block_size:(i + 1) * block_size, j * block_size:(j + 1) * block_size]
-                # Рассчитываем энтропию блока
-                hist, _ = np.histogram(block.flatten(), bins=16, range=(0, 256))
+                # 256 корзин: энтропия блока измеряется в битах без огрубления
+                # до 16 уровней (ранее потолок 4 бита делал проверку >7.8 бит
+                # математически недостижимой).
+                hist, _ = np.histogram(block.flatten(), bins=256, range=(0, 256))
                 hist = hist[hist > 0]
                 if len(hist) > 0:
                     probs = hist / np.sum(hist)
-                    entropy = -np.sum(probs * np.log2(probs + 1e-10))
+                    # hist уже очищен от нулевых корзин, поэтому log2(0) не
+                    # возникает; epsilon здесь раньше давал отрицательную
+                    # энтропию для однотонных блоков.
+                    entropy = -np.sum(probs * np.log2(probs))
                     block_entropies.append(entropy)
                     entropy_map[i, j] = entropy
 
@@ -5045,6 +5298,8 @@ class FileAnalyzer:
                 'std_entropy': 0.0,
                 'min_entropy': 0.0,
                 'max_entropy': 0.0,
+                'normalized_mean_entropy': 0.0,
+                'theoretical_max_entropy': 0.0,
                 'block_count': 0,
                 'suspicion_level': 10,
                 'interpretation': 'Недостаточно данных',
@@ -5056,31 +5311,37 @@ class FileAnalyzer:
         min_entropy = np.min(block_entropies)
         max_entropy = np.max(block_entropies)
 
-        # Низкая дисперсия энтропии по блокам может указывать на стеганографию
-        # Естественные изображения имеют вариативную энтропию по блокам
-        if std_entropy < 0.3:
-            suspicion_level = 85
-            interpretation = 'Подозрительно низкая вариативность энтропии по блокам'
-        elif std_entropy < 0.5:
-            suspicion_level = 60
-            interpretation = 'Умеренная вариативность энтропии'
-        elif std_entropy < 0.8:
+        # 64 пикселя в блоке 8x8 не могут дать больше log2(64)=6 бит даже
+        # при 256 корзинах. Нормируем на достижимый максимум, чтобы порог
+        # «почти равномерный блок» был осмысленным.
+        theoretical_max = min(8.0, float(np.log2(max(1, block_size * block_size))))
+        normalized_mean = mean_entropy / theoretical_max if theoretical_max > 0 else 0.0
+        if normalized_mean > 0.9 and std_entropy < 0.4:
+            suspicion_level = 70
+            interpretation = 'Все блоки почти равномерны и однородны — возможна LSB-замена, но также шум/градиент/сжатие'
+        elif mean_entropy < 0.5:
+            suspicion_level = 0
+            interpretation = 'Однотонные или почти однотонные блоки — признаков скрытого шума нет'
+        elif std_entropy < 0.3:
             suspicion_level = 30
-            interpretation = 'Нормальная вариативность энтропии'
+            interpretation = 'Низкая вариативность блочной энтропии (неспецифичный признак: однотонные и синтетические изображения дают тот же результат)'
+        elif std_entropy < 0.5:
+            suspicion_level = 25
+            interpretation = 'Умеренная вариативность энтропии по блокам'
+        elif std_entropy < 0.8:
+            suspicion_level = 15
+            interpretation = 'Обычная вариативность энтропии по блокам'
         else:
             suspicion_level = 10
-            interpretation = 'Высокая вариативность энтропии (естественно)'
-
-        # Дополнительная проверка: слишком высокая энтропия во всех блоках
-        if mean_entropy > 7.8 and std_entropy < 0.4:
-            suspicion_level = min(100, suspicion_level + 15)
-            interpretation += ' + аномально высокая энтропия во всех блоках'
+            interpretation = 'Высокая вариативность энтропии по блокам (обычно для детальных изображений)'
 
         return {
             'mean_entropy': float(mean_entropy),
             'std_entropy': float(std_entropy),
             'min_entropy': float(min_entropy),
             'max_entropy': float(max_entropy),
+            'normalized_mean_entropy': float(normalized_mean),
+            'theoretical_max_entropy': float(theoretical_max),
             'block_count': len(block_entropies),
             'suspicion_level': suspicion_level,
             'interpretation': interpretation,
@@ -5137,35 +5398,25 @@ class FileAnalyzer:
         expected = total / 2
         chi_square = ((zeros_count - expected) ** 2 + (ones_count - expected) ** 2) / expected
 
-        # ИНТЕРПРЕТАЦИЯ:
-        # - Очень низкий p-value (<0.01) = распределение СТАТИСТИЧЕСКИ ЗНАЧИМО отлично от 50/50 → ЕСТЕСТВЕННОЕ изображение
-        # - Очень высокий p-value (>0.8) = распределение СЛИШКОМ близко к 50/50 → ПОДОЗРИТЕЛЬНО (стеганография)
-        # - Средние значения = неопределённость
+        # ВАЖНО: это тест на СМЕЩЕНИЕ (H0: p=0.5), а не детектор
+        # стеганографии. Высокий p-value означает лишь отсутствие
+        # доказательств смещения; он бывает и у случайных, и у насыщенных
+        # изображений. Поэтому не ставим ему высокий балл подозрительности.
+        # Основной статистический тест для LSB-замены — анализ пар значений
+        # (analyze_lsb_chi_square) и RS-анализ ниже.
+        is_significant = bool(p_value < 0.05)
         if p_value > 0.85:
-            suspicion_level = 90
-            interpretation = 'Крайне подозрительно: распределение искусственно близко к 50/50 (p=%.4f)' % p_value
-            is_significant = True
-        elif p_value > 0.7:
-            suspicion_level = 75
-            interpretation = 'Подозрительно: распределение слишком равномерное (p=%.4f)' % p_value
-            is_significant = True
+            suspicion_level = 35
+            interpretation = 'Младшие биты почти несмещены (p=%.4f); это совместимо и с шумом, и с LSB-заменой — нужен парный тест' % p_value
         elif p_value > 0.3:
-            suspicion_level = 40
-            interpretation = 'Умеренная равномерность распределения (p=%.4f)' % p_value
-            is_significant = False
-        elif p_value > 0.05:
             suspicion_level = 20
-            interpretation = 'Незначительное отклонение от равномерности (p=%.4f)' % p_value
-            is_significant = False
-        else:  # p_value <= 0.05
+            interpretation = 'Умеренная равномерность младших битов (p=%.4f)' % p_value
+        elif p_value > 0.05:
+            suspicion_level = 12
+            interpretation = 'Слабое отклонение от равномерности (p=%.4f)' % p_value
+        else:
             suspicion_level = 5
-            interpretation = 'Естественное распределение с выраженным смещением (p=%.4f)' % p_value
-            is_significant = True
-
-        # Усиление подозрения при очень низком хи-квадрат
-        if chi_square < 0.1:
-            suspicion_level = min(100, suspicion_level + 10)
-            interpretation += ' | χ²=%.3f (очень низкий)' % chi_square
+            interpretation = 'Обнаружено статистически значимое смещение младших битов (p=%.4f)' % p_value
 
         return {
             'zeros_count': int(zeros_count),
@@ -5178,7 +5429,174 @@ class FileAnalyzer:
             'suspicion_level': suspicion_level,
             'interpretation': interpretation,
             'is_statistically_significant': is_significant,
-            'description': 'Равномерное распределение младших битов (близко к 50/50) часто указывает на стеганографию. Естественные изображения обычно имеют статистически значимое смещение.'
+            'description': 'Проверяется только доля единичных младших битов (биномиальный тест H0: 50/50). Несмещённость не доказывает стеганографию; для LSB-замены используйте парный χ² и RS-анализ.'
+        }
+
+    @staticmethod
+    def _rgb_or_gray_channels(pixels: np.ndarray) -> list:
+        """Возвращает каналы 0..255 без альфа-канала; альфа не является LSB-носителем."""
+        arr = np.asarray(pixels)
+        if arr.ndim == 2:
+            return [arr]
+        if arr.ndim == 3:
+            return [arr[:, :, c] for c in range(min(3, arr.shape[2]))]
+        return []
+
+    @staticmethod
+    def analyze_lsb_chi_square(pixels: np.ndarray) -> dict:
+        """Парный χ²-тест Уэстфельда—Пфитцмана для LSB-замены.
+
+        Для пар значений (2k, 2k+1) проверяется H0: частоты равны. При
+        заполнении LSB случайными битами пары выравниваются, и статистика
+        возрастает; малые p-value означают, что выравнивание НЕ обнаружено.
+        Высокое p-value — лишь совместимость с LSB-заменой, не доказательство.
+        """
+        arr = np.asarray(pixels)
+        if arr.size == 0:
+            return {
+                'chi_square': 0.0, 'degrees_of_freedom': 0, 'p_value': 1.0,
+                'active_pairs': 0, 'suspicion_level': 0, 'reliable': False,
+                'channels': [], 'interpretation': 'Недостаточно данных для парного χ²-теста',
+                'description': 'Парный χ²-тест выравнивания частот соседних значений (2k, 2k+1).'
+            }
+        if arr.dtype != np.uint8 or arr.ndim not in (2, 3):
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        channels = FileAnalyzer._rgb_or_gray_channels(arr)
+        total_stat = 0.0
+        total_dof = 0
+        total_active = 0
+        total_values = 0
+        per_channel = []
+        for index, channel in enumerate(channels):
+            values = channel.reshape(-1)
+            counts = np.bincount(values, minlength=256).astype(np.float64)
+            even = counts[0:256:2]
+            odd = counts[1:256:2]
+            pair_totals = even + odd
+            active = pair_totals > 0
+            statistic = float(np.sum((even[active] - odd[active]) ** 2 / pair_totals[active]))
+            dof = int(np.count_nonzero(active) - 1)
+            p_value = float(chi2_distribution.sf(statistic, dof)) if dof > 0 else 1.0
+            total_stat += statistic
+            total_dof += max(0, dof)
+            total_active += int(np.count_nonzero(active))
+            total_values += int(values.size)
+            per_channel.append({
+                'channel': index, 'chi_square': statistic, 'degrees_of_freedom': dof,
+                'p_value': p_value, 'active_pairs': int(np.count_nonzero(active))
+            })
+        # Парные статистики независимых каналов складываются, степени свободы тоже.
+        p_total = float(chi2_distribution.sf(total_stat, total_dof)) if total_dof > 0 else 1.0
+        reliable = total_values >= 4096 and total_active >= 64 and total_dof >= 64
+        if not reliable:
+            suspicion = 0
+            interpretation = 'Недостаточно пикселей/активных пар для надёжного парного χ²-теста (нужно >=4096 значений и >=64 активных пар)'
+        elif p_total >= 0.999:
+            suspicion = 80
+            interpretation = 'Сильное выравнивание пар значений (p=%.5f): совместимо с LSB-заменой. Требует проверки RS и визуального анализа.' % p_total
+        elif p_total >= 0.99:
+            suspicion = 55
+            interpretation = 'Заметное выравнивание пар значений (p=%.5f): возможна LSB-замена' % p_total
+        elif p_total >= 0.95:
+            suspicion = 25
+            interpretation = 'Слабое выравнивание пар (p=%.4f): вывод неопределён' % p_total
+        else:
+            suspicion = 5
+            interpretation = 'Распределение пар значимо не выровнено (p=%.5f): признаки LSB-замены не обнаружены' % p_total
+        return {
+            'chi_square': float(total_stat), 'degrees_of_freedom': int(total_dof),
+            'p_value': float(p_total), 'active_pairs': int(total_active),
+            'sample_values': int(total_values), 'suspicion_level': suspicion,
+            'reliable': bool(reliable), 'channels': per_channel,
+            'interpretation': interpretation,
+            'description': 'Парный χ²-тест: сравниваются частоты значений 2k и 2k+1. Высокое p-value указывает на выравнивание, характерное для LSB-замены; это статистический признак, а не доказательство.'
+        }
+
+    @staticmethod
+    def analyze_rs(pixels: np.ndarray, block_size: int = 4) -> dict:
+        """RS-анализ Фридрих и соавт. с маской и двойственной маской.
+
+        Группы соседних пикселей возмущаются F(x)=x+1 для чётных и x-1 для
+        нечётных. Считаются доли регулярных/сингулярных групп для маски
+        [0,1,0,1,...] и дополнительной. Оценка длины вложения применима
+        только при R_M>S_M; при сильном вложении или шумном изображении
+        она ненадёжна и помечается как недоступная.
+        """
+        if block_size < 2 or block_size % 2:
+            raise ValueError('block_size должен быть чётным и >= 2')
+        arr = np.asarray(pixels)
+        if arr.size == 0 or arr.ndim not in (2, 3):
+            return {
+                'r_plus': 0.0, 's_plus': 0.0, 'r_minus': 0.0, 's_minus': 0.0,
+                'imbalance': 0.0, 'estimated_payload_rate': None,
+                'estimate_available': False, 'group_count': 0, 'reliable': False,
+                'suspicion_level': 0, 'interpretation': 'Недостаточно данных для RS-анализа'
+            }
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        counts = np.zeros(4, dtype=np.int64)  # R_M, S_M, R_-M, S_-M
+        groups_total = 0
+        base_mask = (np.arange(block_size) % 2) == 1
+        for channel in FileAnalyzer._rgb_or_gray_channels(arr):
+            flat = channel.reshape(-1).astype(np.int16)
+            usable = (flat.size // block_size) * block_size
+            if usable < block_size:
+                continue
+            blocks = flat[:usable].reshape(-1, block_size)
+            f0 = np.abs(np.diff(blocks, axis=1)).sum(axis=1)
+            for variant, mask in enumerate((base_mask, ~base_mask)):
+                flipped = blocks.copy()
+                selected = blocks[:, mask]
+                flipped[:, mask] = np.where(selected % 2 == 0, selected + 1, selected - 1)
+                f1 = np.abs(np.diff(flipped, axis=1)).sum(axis=1)
+                counts[variant * 2] += int(np.count_nonzero(f1 > f0))
+                counts[variant * 2 + 1] += int(np.count_nonzero(f1 < f0))
+            groups_total += int(len(blocks))
+        if groups_total == 0:
+            return {
+                'r_plus': 0.0, 's_plus': 0.0, 'r_minus': 0.0, 's_minus': 0.0,
+                'imbalance': 0.0, 'estimated_payload_rate': None,
+                'estimate_available': False, 'group_count': 0, 'reliable': False,
+                'suspicion_level': 0, 'interpretation': 'Изображение слишком мало для RS-анализа'
+            }
+        r_plus, s_plus, r_minus, s_minus = (counts / groups_total).tolist()
+        d_plus = r_plus - s_plus
+        d_minus = r_minus - s_minus
+        estimate = None
+        if d_minus > 1e-9 and d_plus >= 0:
+            candidate = 1.0 - d_plus / d_minus
+            if -0.05 <= candidate <= 1.05:
+                estimate = float(np.clip(candidate, 0.0, 1.0))
+        reliable = groups_total >= 1024
+        if not reliable:
+            suspicion = 0
+            interpretation = 'Недостаточно групп (нужно >=1024) для устойчивого RS-вывода'
+        elif d_plus < 0 and abs(d_plus) > 0.01:
+            suspicion = 40
+            interpretation = 'R_M<S_M: изображение уже насыщено LSB-изменениями либо сильно зашумлено; оценка доли вложения недоступна'
+        elif estimate is not None and estimate >= 0.35:
+            suspicion = 70
+            interpretation = 'RS-оценка доли изменённых LSB ≈ %.0f%% — возможна LSB-стеганография' % (estimate * 100)
+        elif estimate is not None and estimate >= 0.10:
+            suspicion = 45
+            interpretation = 'RS-оценка доли изменённых LSB ≈ %.0f%% — слабый признак, нужна проверка' % (estimate * 100)
+        elif abs(d_plus) <= 0.01:
+            suspicion = 20
+            interpretation = 'R_M≈S_M: RS-асимметрия отсутствует (возможно полное вложение или шум; неспецифично)'
+        else:
+            suspicion = 10
+            interpretation = 'RS-асимметрия мала: выраженных признаков LSB-замены не обнаружено'
+        return {
+            'r_plus': float(r_plus), 's_plus': float(s_plus),
+            'r_minus': float(r_minus), 's_minus': float(s_minus),
+            'imbalance': float(d_plus),
+            'estimated_payload_rate': estimate, 'estimate_available': estimate is not None,
+            'group_count': int(groups_total), 'reliable': bool(reliable),
+            'suspicion_level': suspicion, 'interpretation': interpretation,
+            # Совместимые с прежним интерфейсом псевдонимы:
+            'rpm': float(r_plus), 'spm': float(s_plus),
+            'rmm': float(r_minus), 'smm': float(s_minus),
+            'description': 'RS-анализ (маска/двойственная маска). Оценка payload_rate — статистическая, а не точное извлечение; для цветных изображений каналы объединены, альфа исключена.'
         }
 
     @staticmethod
@@ -5335,10 +5753,16 @@ class FileAnalyzer:
         Анализирует гистограмму распределения значений.
         Выявляет аномалии в распределении (провалы, пики, периодичность).
         """
-        # Строим гистограмму
-        if data.ndim == 3:
-            data = data.flatten()
-        histogram, bin_edges = np.histogram(data, bins=256, range=(0, 256))
+        # Строим гистограмму только по информативным каналам: альфа-канал
+        # не должен искажать распределение RGB-пикселей.
+        arr = np.asarray(data)
+        if arr.ndim == 3:
+            arr = arr[..., :min(3, arr.shape[2])]
+        elif arr.ndim not in (1, 2):
+            arr = arr.reshape(-1)
+        values = np.clip(arr, 0, 255).astype(np.uint8, copy=False).reshape(-1)
+        histogram, bin_edges = np.histogram(values, bins=256, range=(0, 256))
+        total_values = int(values.size)
 
         # Анализируем гладкость гистограммы
         smoothness = np.mean(np.abs(np.diff(histogram)))
@@ -5347,35 +5771,50 @@ class FileAnalyzer:
         peaks = np.where(histogram > np.mean(histogram) + 2 * np.std(histogram))[0]
         valleys = np.where(histogram < np.mean(histogram) - 2 * np.std(histogram))[0]
 
-        # Периодичность может указывать на стеганографию
-        # Проверяем корреляцию между соседними бинами
-        autocorr = np.correlate(histogram - np.mean(histogram),
-                                histogram - np.mean(histogram), mode='full')
-        periodicity_score = np.max(autocorr[len(autocorr) // 2 + 1:]) / autocorr[len(autocorr) // 2] if autocorr[
-                                                                                                            len(autocorr) // 2] != 0 else 0.0
+        # Периодичность: максимальная нормированная автокорреляция гистограммы
+        # при ненулевых лагах. Раньше знаменатель брался из середины массива
+        # корреляции и мог случайно оказаться нулём; используем lag-0.
+        centered = histogram.astype(np.float64) - np.mean(histogram)
+        autocorr = np.correlate(centered, centered, mode='full')
+        zero_lag = float(autocorr[len(autocorr) // 2]) if len(autocorr) else 0.0
+        periodicity_score = 0.0
+        if zero_lag > 0 and len(histogram) > 2:
+            neighbors = np.maximum(0.0, autocorr[len(autocorr) // 2 + 1:])
+            periodicity_score = float(np.max(neighbors) / zero_lag)
 
-        # Анализ равномерности распределения (тест Колмогорова-Смирнова)
-        from scipy.stats import kstest
-        ks_stat, ks_pvalue = kstest(histogram, 'uniform')
+        # Тест равномерности распределения значений: χ² Пирсона по 256 корзинам.
+        # Раньше здесь вызывался kstest(histogram, 'uniform'), который сравнивал
+        # СЧЁТЧИКИ корзин с равномерным распределением и был статистически
+        # некорректен. Ожидаемая частота для каждой корзины = N/256.
+        expected = total_values / 256.0
+        if expected > 0:
+            chi_square_stat = float(np.sum((histogram - expected) ** 2 / expected))
+            chi_square_pvalue = float(chi2_distribution.sf(chi_square_stat, 255))
+        else:
+            chi_square_stat = 0.0
+            chi_square_pvalue = 1.0
+        reliable = total_values >= 65536
 
         # Интерпретация результатов
         suspicion_level = 0
         issues = []
         if len(peaks) > 10:
-            suspicion_level += 20
+            suspicion_level += 10
             issues.append('Много пиков (%d)' % len(peaks))
         if len(valleys) > 10:
-            suspicion_level += 20
+            suspicion_level += 10
             issues.append('Много провалов (%d)' % len(valleys))
         if periodicity_score > 0.3:
-            suspicion_level += 30
+            suspicion_level += 20
             issues.append('Периодичность (%.2f)' % periodicity_score)
         if smoothness < np.mean(histogram) * 0.1:
-            suspicion_level += 20
+            suspicion_level += 10
             issues.append('Негладкое распределение')
-        if ks_pvalue > 0.95:  # Слишком равномерное распределение
-            suspicion_level += 25
-            issues.append('Искусственно равномерное распределение (KS p=%.3f)' % ks_pvalue)
+        if reliable and chi_square_pvalue > 0.99:
+            suspicion_level += 20
+            issues.append('Гистограмма неотличима от равномерной (χ² p=%.4f); это может быть шум/шифр, но не только стеганография' % chi_square_pvalue)
+        if not reliable:
+            issues.append('Выборка менее 65 536 значений — вывод о равномерности гистограммы предварительный')
 
         return {
             'histogram': histogram.tolist(),
@@ -5383,8 +5822,15 @@ class FileAnalyzer:
             'peaks_count': len(peaks),
             'valleys_count': len(valleys),
             'periodicity_score': float(periodicity_score),
-            'ks_statistic': float(ks_stat),
-            'ks_pvalue': float(ks_pvalue),
+            'chi_square_statistic': float(chi_square_stat),
+            'chi_square_pvalue': float(chi_square_pvalue),
+            'degrees_of_freedom': 255,
+            # Устаревшие имена сохранены для совместимости API; значения теперь
+            # относятся к корректному χ²-тесту, а не к KS.
+            'ks_statistic': float(chi_square_stat),
+            'ks_pvalue': float(chi_square_pvalue),
+            'sample_values': total_values,
+            'reliable': bool(reliable),
             'suspicion_level': min(suspicion_level, 100),
             'issues': issues,
             'interpretation': ', '.join(issues) if issues else 'Нормальное распределение'
@@ -5575,6 +6021,31 @@ class FileAnalyzer:
             }
 
     @staticmethod
+    def decode_pcm_samples(frames: bytes, sample_width: int, channels: int = 1) -> np.ndarray:
+        """Декодирует PCM WAV (8/16/24/32 бит) в знаковые целые одного канала."""
+        if sample_width not in (1, 2, 3, 4):
+            raise ValueError(f"Неподдерживаемая разрядность PCM: {sample_width * 8} бит")
+        if channels < 1:
+            raise ValueError("Некорректное число аудиоканалов")
+        block_align = sample_width * channels
+        usable = len(frames) - (len(frames) % block_align)
+        raw = frames[:usable]
+        if sample_width == 1:
+            samples = np.frombuffer(raw, dtype=np.uint8).astype(np.int16) - 128
+        elif sample_width == 2:
+            samples = np.frombuffer(raw, dtype='<i2')
+        elif sample_width == 4:
+            samples = np.frombuffer(raw, dtype='<i4')
+        else:
+            # 24-bit PCM: собираем знаковое 32-битное значение вручную.
+            octets = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+            values = octets[:, 0] | (octets[:, 1] << 8) | (octets[:, 2] << 16)
+            samples = np.where(values >= 0x800000, values - 0x1000000, values).astype(np.int32)
+        if samples.size % channels:
+            samples = samples[:samples.size - (samples.size % channels)]
+        return samples.reshape(-1, channels)[:, 0]
+
+    @staticmethod
     def analyze_audio_spectral_features(audio_path: str) -> dict:
         """
         Анализирует спектральные характеристики аудиофайла.
@@ -5597,17 +6068,13 @@ class FileAnalyzer:
                 n_channels = wav.getnchannels()
                 sample_rate = wav.getframerate()
                 n_frames = wav.getnframes()
+                sample_width = wav.getsampwidth()
+                if wav.getcomptype() != 'NONE':
+                    raise ValueError("Поддерживается только несжатый PCM WAV")
                 frames = wav.readframes(n_frames)
 
-                # Конвертируем в массив
-                if wav.getsampwidth() == 2:  # 16-bit
-                    audio_data = np.frombuffer(frames, dtype=np.int16)
-                else:  # 8-bit
-                    audio_data = np.frombuffer(frames, dtype=np.uint8).astype(np.int16) - 128
-
-                # Для стерео берем один канал
-                if n_channels > 1:
-                    audio_data = audio_data[::n_channels]
+                # 8/16/24/32-битный PCM и корректное межканальное выравнивание.
+                audio_data = FileAnalyzer.decode_pcm_samples(frames, sample_width, n_channels)
 
                 if len(audio_data) < 1024:
                     return {
@@ -5741,15 +6208,21 @@ class FileAnalyzer:
             }
 
     @staticmethod
+    def _to_gray(pixels: np.ndarray) -> np.ndarray:
+        """RGB/RGBA -> uint8 grayscale; alpha is never treated as color."""
+        arr = np.asarray(pixels)
+        if arr.ndim == 3:
+            arr = arr[..., :3]
+            return cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+        return arr.astype(np.uint8)
+
+    @staticmethod
     def analyze_gradient_statistics(pixels: np.ndarray) -> dict:
         """
         Анализирует статистику градиентов изображения.
         Стеганография изменяет распределение градиентов, делая его более равномерным.
         """
-        if pixels.ndim == 3:
-            gray = cv2.cvtColor(pixels.astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        else:
-            gray = pixels.astype(np.uint8)
+        gray = FileAnalyzer._to_gray(pixels)
 
         # Вычисляем градиенты Собеля
         sobelx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
@@ -5809,10 +6282,7 @@ class FileAnalyzer:
         Анализирует частотный спектр изображения (DCT и FFT).
         Стеганография создает аномалии в высокочастотных компонентах.
         """
-        if pixels.ndim == 3:
-            gray = cv2.cvtColor(pixels.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-        else:
-            gray = pixels.astype(np.float32)
+        gray = FileAnalyzer._to_gray(pixels).astype(np.float32)
 
         h, w = gray.shape
 
@@ -5891,10 +6361,7 @@ class FileAnalyzer:
         Анализирует текстурные признаки изображения через GLCM без использования skimage.
         Результаты идентичны graycomatrix/graycoprops.
         """
-        if pixels.ndim == 3:
-            gray = cv2.cvtColor(pixels.astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        else:
-            gray = pixels.astype(np.uint8)
+        gray = FileAnalyzer._to_gray(pixels)
 
         # Нормализуем до 8 уровней для устойчивости GLCM
         gray_8bit = (gray // 32).clip(0, 7).astype(np.uint8)
@@ -6016,10 +6483,7 @@ class FileAnalyzer:
         Анализирует вейвлет-коэффициенты изображения без использования pywt.
         Реализовано двухуровневое разложение Хаара через numpy.
         """
-        if pixels.ndim == 3:
-            gray = cv2.cvtColor(pixels.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-        else:
-            gray = pixels.astype(np.float32)
+        gray = FileAnalyzer._to_gray(pixels).astype(np.float32)
 
         def haar_step(image):
             # Разделяем на четные и нечетные строки/столбцы
@@ -6120,10 +6584,7 @@ class FileAnalyzer:
         Метрика α = |f(2i,2i+1) - f(2i+1,2i+2)| / (f(2i,2i+1) + f(2i+1,2i+2))
         Низкое α (< 0.05) → сильный признак стеганографии.
         """
-        if pixels.ndim == 3:
-            gray = cv2.cvtColor(pixels.astype(np.uint8), cv2.COLOR_RGB2GRAY)
-        else:
-            gray = pixels.astype(np.uint8)
+        gray = FileAnalyzer._to_gray(pixels)
         h, w = gray.shape
         if h < 2 or w < 2:
             return {
@@ -6253,7 +6714,7 @@ class FileAnalyzer:
             }
 
     @staticmethod
-    def analyze_file_for_stego(file_path: str, cancel_event=None) -> dict:
+    def analyze_file_for_stego(file_path: str, cancel_event=None, progress_callback=None) -> dict:
         """
         Проводит полный анализ файла на наличие стеганографических данных с расширенным набором тестов (15+ метрик).
         """
@@ -6268,6 +6729,17 @@ class FileAnalyzer:
         }
 
         start_time = time.time()
+
+        def notify(percent, message):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Анализ отменен пользователем")
+            if progress_callback is not None:
+                try:
+                    progress_callback(percent, message)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
 
         try:
             # Получаем информацию о файле
@@ -6288,6 +6760,7 @@ class FileAnalyzer:
                 'interpretation': 'Высокая энтропия' if entropy > 7.5 else 'Средняя энтропия' if entropy > 6.5 else 'Низкая энтропия',
                 'description': 'Энтропия измеряет случайность данных. Высокая энтропия (>7.5) может указывать на зашифрованные или скрытые данные.'
             }
+            notify(8, "Проверка энтропии завершена")
 
             # Анализ изображений/аудио
             file_ext = os.path.splitext(file_path)[1].lower()
@@ -6297,6 +6770,7 @@ class FileAnalyzer:
                     if img.mode not in ['RGB', 'RGBA', 'L']:
                         img = img.convert('RGB')
                     pixels = np.array(img)
+                notify(12, "Изображение загружено")
 
                 # Анализ распределения LSB
                 if cancel_event and cancel_event.is_set():
@@ -6307,8 +6781,39 @@ class FileAnalyzer:
                     'suspicion_level': lsb_analysis['suspicion_level'],
                     'interpretation': lsb_analysis['interpretation'],
                     'details': lsb_analysis,
-                    'description': 'Анализ распределения младших битов. Равномерное распределение (баланс ~0.5) может указывать на стеганографию.'
+                    'description': 'Доля единичных младших битов (balance — отклонение от 0,5; 0 — идеальный баланс). Несмещённость неспецифична.'
                 }
+                notify(20, "Распределение младших битов")
+
+                # Парный χ² Уэстфельда—Пфитцмана: основной статистический тест
+                # именно на LSB-замену (а не на долю единиц).
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Анализ отменен пользователем")
+                lsb_chi = FileAnalyzer.analyze_lsb_chi_square(pixels)
+                results['tests']['lsb_chi_square'] = {
+                    'value': lsb_chi['p_value'],
+                    'suspicion_level': lsb_chi['suspicion_level'],
+                    'interpretation': lsb_chi['interpretation'],
+                    'details': lsb_chi,
+                    'reliable': lsb_chi['reliable'],
+                    'description': lsb_chi['description']
+                }
+                notify(23, "Парный χ²-тест LSB")
+
+                # RS-анализ с маской и двойственной маской (реальные группы
+                # пикселей, а не подсчёт чётных/нечётных блоков).
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Анализ отменен пользователем")
+                rs_analysis = FileAnalyzer.analyze_rs(pixels)
+                results['tests']['rs_analysis'] = {
+                    'value': rs_analysis['imbalance'],
+                    'suspicion_level': rs_analysis['suspicion_level'],
+                    'interpretation': rs_analysis['interpretation'],
+                    'details': rs_analysis,
+                    'reliable': rs_analysis['reliable'],
+                    'description': rs_analysis['description']
+                }
+                notify(25, "RS-анализ")
 
                 # Анализ шумового паттерна
                 if cancel_event and cancel_event.is_set():
@@ -6321,6 +6826,7 @@ class FileAnalyzer:
                     'details': noise_analysis,
                     'description': 'Анализ шумовой компоненты изображения. Высокая дисперсия шума может указывать на скрытые данные.'
                 }
+                notify(27, "Шумовой паттерн")
 
                 # Гистограммный анализ
                 if cancel_event and cancel_event.is_set():
@@ -6333,6 +6839,7 @@ class FileAnalyzer:
                     'details': histogram_analysis,
                     'description': 'Анализ гистограммы распределения значений пикселей. Аномалии могут указывать на стеганографию.'
                 }
+                notify(34, "Гистограмма")
 
                 # Анализ корреляции пикселей
                 if cancel_event and cancel_event.is_set():
@@ -6345,6 +6852,7 @@ class FileAnalyzer:
                     'details': correlation_analysis,
                     'description': 'Анализ корреляции между соседними пикселями. Снижение корреляции может указывать на стеганографию.'
                 }
+                notify(41, "Корреляция пикселей")
 
                 # Анализ энтропии по блокам
                 if cancel_event and cancel_event.is_set():
@@ -6357,6 +6865,7 @@ class FileAnalyzer:
                     'details': block_entropy_analysis,
                     'description': 'Анализ вариативности энтропии по блокам изображения. Низкая вариативность может указывать на стеганографию.'
                 }
+                notify(48, "Блочная энтропия")
 
                 # Анализ корреляции цветовых каналов (только для цветных изображений)
                 if pixels.ndim == 3 and pixels.shape[2] >= 3:
@@ -6371,6 +6880,7 @@ class FileAnalyzer:
                             'details': color_corr_analysis,
                             'description': 'Анализ корреляции между цветовыми каналами. Нарушение естественных соотношений может указывать на стеганографию.'
                         }
+                notify(54, "Цветовые каналы")
 
                 # Анализ артефактов JPEG (только для JPEG)
                 if file_ext in ['.jpg', '.jpeg']:
@@ -6385,6 +6895,7 @@ class FileAnalyzer:
                             'details': jpeg_analysis,
                             'description': 'Анализ артефактов JPEG сжатия. Аномальная блочность может указывать на стеганографию.'
                         }
+                notify(59, "Артефакты JPEG")
 
                 # НОВЫЕ МЕТРИКИ (добавлены в улучшенной версии):
 
@@ -6399,6 +6910,7 @@ class FileAnalyzer:
                     'details': gradient_analysis,
                     'description': 'Анализ распределения градиентов изображения. Аномальная равномерность градиентов может указывать на стеганографию.'
                 }
+                notify(66, "Анализ градиентов")
 
                 # Анализ частотного спектра (DCT)
                 if cancel_event and cancel_event.is_set():
@@ -6411,6 +6923,7 @@ class FileAnalyzer:
                     'details': freq_analysis,
                     'description': 'Анализ распределения DCT коэффициентов. Аномалии в высокочастотных компонентах могут указывать на стеганографию.'
                 }
+                notify(73, "Частотный анализ")
 
                 # Анализ текстурных признаков (GLCM)
                 if cancel_event and cancel_event.is_set():
@@ -6423,6 +6936,7 @@ class FileAnalyzer:
                     'details': texture_analysis,
                     'description': 'Анализ текстурных характеристик через GLCM. Аномальная однородность текстуры может указывать на стеганографию.'
                 }
+                notify(80, "Текстурные признаки")
 
                 # Анализ вейвлет-коэффициентов
                 if cancel_event and cancel_event.is_set():
@@ -6435,6 +6949,7 @@ class FileAnalyzer:
                     'details': wavelet_analysis,
                     'description': 'Анализ распределения вейвлет-коэффициентов. Нарушение естественной субгауссовости может указывать на стеганографию.'
                 }
+                notify(87, "Вейвлет-анализ")
 
                 # Анализ статистики пар пикселей (метод Кера)
                 if cancel_event and cancel_event.is_set():
@@ -6447,12 +6962,17 @@ class FileAnalyzer:
                     'details': pairwise_analysis,
                     'description': 'Метод Кера: анализ асимметрии пар пикселей с разницей 1. Симметрия распределения может указывать на LSB стеганографию.'
                 }
+                notify(94, "Статистика пар пикселей")
 
             elif file_ext == '.wav':
                 # Анализ аудио файла
                 with wave.open(file_path, 'rb') as wav:
+                    if wav.getcomptype() != 'NONE':
+                        raise ValueError("Поддерживается только несжатый PCM WAV")
+                    sample_width = wav.getsampwidth()
+                    n_channels = wav.getnchannels()
                     frames = wav.readframes(wav.getnframes())
-                    audio_data = np.frombuffer(frames, dtype=np.uint8)
+                    audio_data = FileAnalyzer.decode_pcm_samples(frames, sample_width, n_channels)
 
                 # Анализ распределения LSB для аудио
                 if cancel_event and cancel_event.is_set():
@@ -6465,18 +6985,27 @@ class FileAnalyzer:
                     'details': lsb_analysis,
                     'description': 'Анализ распределения младших битов аудиоданных. Равномерное распределение может указывать на стеганографию.'
                 }
+                notify(30, "Распределение младших битов аудио")
 
                 # Гистограммный анализ для аудио
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("Анализ отменен пользователем")
-                histogram_analysis = FileAnalyzer.analyze_histogram(audio_data)
+                # analyze_histogram работает с 8-битными значениями. Для более
+                # широкого PCM используем старший байт (нормализация к 8 битам),
+                # а не обрезаем знаковые сэмплы до 0..255.
+                if sample_width == 1:
+                    histogram_values = audio_data + 128
+                else:
+                    histogram_values = (audio_data >> (sample_width * 8 - 8)) + 128
+                histogram_analysis = FileAnalyzer.analyze_histogram(histogram_values)
                 results['tests']['histogram'] = {
                     'value': histogram_analysis['smoothness'],
                     'suspicion_level': histogram_analysis['suspicion_level'],
                     'interpretation': histogram_analysis['interpretation'],
                     'details': histogram_analysis,
-                    'description': 'Анализ гистограммы распределения аудиосэмплов.'
+                    'description': 'Анализ гистограммы 8-битной нормализации аудиосэмплов (старший байт для 16/24/32-бит PCM).'
                 }
+                notify(52, "Гистограмма аудио")
 
                 # Спектральный анализ аудио
                 if cancel_event and cancel_event.is_set():
@@ -6490,6 +7019,7 @@ class FileAnalyzer:
                         'details': spectral_analysis,
                         'description': 'Анализ спектральных характеристик аудио. Низкая вариативность спектра может указывать на стеганографию.'
                     }
+                notify(88, "Спектральный анализ аудио")
 
                 # Анализ zero-crossing rate и временных признаков
                 if cancel_event and cancel_event.is_set():
@@ -6497,9 +7027,12 @@ class FileAnalyzer:
                 # (Уже включен в spectral_analysis, но можно расширить при необходимости)
 
             # Рассчитываем общий уровень подозрительности с учетом весов тестов
+            notify(96, "Расчёт итоговых оценок")
             suspicion_levels = []
             weights = {
                 'lsb_distribution': 1.2,
+                'lsb_chi_square': 2.0,
+                'rs_analysis': 1.4,
                 'block_entropy': 1.1,
                 'pixel_correlation': 1.1,
                 'pairwise_statistics': 1.3,  # Метод Кера очень надежен для LSB
@@ -6531,17 +7064,23 @@ class FileAnalyzer:
                     min(100, weighted_sum / weight_sum if weight_sum > 0 else np.mean(suspicion_levels)))
                 results['test_count'] = len(suspicion_levels)
 
-                # Расчет доверительного интервала (бутстрап)
-                if len(suspicion_levels) >= 5:
-                    bootstrap_samples = 1000
-                    bootstrap_means = []
-                    for _ in range(bootstrap_samples):
-                        sample = np.random.choice(suspicion_levels, size=len(suspicion_levels), replace=True)
-                        bootstrap_means.append(np.mean(sample))
-                    confidence_interval = np.percentile(bootstrap_means, [2.5, 97.5])
-                    results['confidence'] = float(min(100, 100 - (confidence_interval[1] - confidence_interval[0])))
-                else:
-                    results['confidence'] = 50.0  # Низкая уверенность при малом количестве тестов
+                # «Уверенность» — это полнота/согласованность набора тестов,
+                # а не статистическая вероятность наличия стеганографии.
+                # Раньше здесь бутстрапом усреднялись 19 эвристических баллов:
+                # узкий разброс correlated-оценок ошибочно выдавался за высокую
+                # достоверность. Новый показатель прозрачен и не зависит от
+                # случайной выборки. Для содержательного вывода смотрите
+                # отдельные reliable-тесты lsb_chi_square и rs_analysis.
+                available = sum(
+                    1 for item in tests.values()
+                    if item.get('suspicion_level') is not None and item.get('reliable', True)
+                )
+                coverage = available / len(tests) if tests else 0.0
+                results['confidence'] = float(round(100.0 * coverage, 1))
+                results['confidence_meaning'] = (
+                    'Доля доступных и надёжных по объёму данных тестов; '
+                    'не является вероятностью стеганографии.'
+                )
 
             # Генерируем рекомендации
             results['recommendations'] = FileAnalyzer.generate_recommendations(results)
@@ -6575,27 +7114,27 @@ class FileAnalyzer:
         # Основные рекомендации по уровню подозрительности
         if suspicion > 85:
             recommendations.append(
-                '🚨 КРИТИЧЕСКИЙ УРОВЕНЬ: Обнаружены сильные признаки стеганографии (уверенность %.0f%%).' % confidence)
+                '🚨 ВЫСОКИЙ УРОВЕНЬ: Обнаружены выраженные статистические аномалии (полнота данных %.0f%%).' % confidence)
             recommendations.append(
                 '🔍 Настоятельно рекомендуется детальный анализ с использованием специализированных инструментов (Aletheia, StegExpose).')
             recommendations.append('💾 Сохраните оригинальную копию файла до проведения любых манипуляций.')
         elif suspicion > 70:
             recommendations.append(
-                '⚠️ ВЫСОКИЙ УРОВЕНЬ: Обнаружены явные признаки стеганографии (уверенность %.0f%%).' % confidence)
+                '⚠️ ВЫШЕ СРЕДНЕГО: Обнаружены признаки, совместимые со стеганографией (полнота данных %.0f%%).' % confidence)
             recommendations.append('🔍 Рекомендуется извлечение данных с использованием методов: LSB, F5, JSteg.')
             recommendations.append('📊 Сравните с оригинальным файлом (если доступен) для подтверждения.')
         elif suspicion > 55:
             recommendations.append(
-                'ℹ️ СРЕДНИЙ УРОВЕНЬ: Обнаружены признаки, требующие дополнительной проверки (уверенность %.0f%%).' % confidence)
+                'ℹ️ СРЕДНИЙ УРОВЕНЬ: Обнаружены признаки, требующие дополнительной проверки (полнота данных %.0f%%).' % confidence)
             recommendations.append('🔍 Проведите дополнительные тесты с другими алгоритмами анализа.')
             recommendations.append('📈 Проанализируйте файлы из той же серии/сессии для выявления паттернов.')
         elif suspicion > 40:
             recommendations.append(
-                '🔍 НИЗКИЙ УРОВЕНЬ: Некоторые тесты показывают отклонения от нормы (уверенность %.0f%%).' % confidence)
+                '🔍 НИЗКИЙ УРОВЕНЬ: Некоторые тесты показывают отклонения от нормы (полнота данных %.0f%%).' % confidence)
             recommendations.append('ℹ️ Рекомендуется мониторинг при повторном анализе или сравнении с эталоном.')
         else:
             recommendations.append(
-                '✅ Файл не содержит явных признаков стеганографии (уверенность %.0f%%).' % confidence)
+                '✅ Явных признаков стеганографии не обнаружено (полнота данных %.0f%%). Это не доказывает отсутствие вложения.' % confidence)
             recommendations.append('ℹ️ Для критически важных случаев рекомендуется дополнительная верификация.')
 
         # Рекомендации по конкретным тестам
@@ -6613,6 +7152,8 @@ class FileAnalyzer:
                                                reverse=True)[:3]:
                 test_names = {
                     'lsb_distribution': 'Распределение младших битов',
+                    'lsb_chi_square': 'Парный χ²-тест LSB',
+                    'rs_analysis': 'RS-анализ',
                     'block_entropy': 'Энтропия по блокам',
                     'pixel_correlation': 'Корреляция пикселей',
                     'pairwise_statistics': 'Статистика пар пикселей (метод Кера)',
@@ -6637,7 +7178,7 @@ class FileAnalyzer:
 
         if confidence < 60.0:
             recommendations.append(
-                'ℹ️ Низкая уверенность результата. Рекомендуется повторный анализ с другими параметрами.')
+                'ℹ️ Неполные данные: часть тестов недоступна или выборка мала. Рекомендуется увеличить изображение/проверить другие параметры.')
 
         return recommendations
 
@@ -6647,6 +7188,8 @@ class FileAnalyzer:
         Экспортирует отчет в HTML формат с интерактивными графиками.
         """
         try:
+            escape = html.escape
+            safe_filename = escape(os.path.basename(original_file_path) if original_file_path else 'Неизвестный файл')
             # Генерация графиков как base64 изображений
             plots = {}
 
@@ -6687,7 +7230,7 @@ class FileAnalyzer:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Отчет стеганализа - {os.path.basename(original_file_path) if original_file_path else 'Неизвестный файл'}</title>
+    <title>Отчет стеганализа - {safe_filename}</title>
     <style>
         body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 20px; background: #f5f7fa; color: #333; }}
         .container {{ max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 0 20px rgba(0,0,0,0.1); }}
@@ -6724,7 +7267,7 @@ class FileAnalyzer:
     <div class="container">
         <div class="header">
             <h1>📊 Отчет стеганализа</h1>
-            <p>Файл: <strong>{os.path.basename(original_file_path) if original_file_path else 'Неизвестный файл'}</strong></p>
+            <p>Файл: <strong>{safe_filename}</strong></p>
             <p>Дата анализа: {time.strftime("%d.%m.%Y %H:%M:%S")}</p>
         </div>
 
@@ -6736,7 +7279,7 @@ class FileAnalyzer:
             file_info = results.get('file_info', {})
             for key, value in file_info.items():
                 if key not in ['path', 'full_path']:
-                    html_content += f"                <li><strong>{key.capitalize()}:</strong> {value}</li>\n"
+                    html_content += f"                <li><strong>{escape(str(key).capitalize())}:</strong> {escape(str(value))}</li>\n"
 
             html_content += f"""            </ul>
         </div>
@@ -6750,7 +7293,7 @@ class FileAnalyzer:
             <h1 style="margin: 10px 0; color: {'#28a745' if results.get('overall_suspicion', 0) <= 30 else '#ffc107' if results.get('overall_suspicion', 0) <= 60 else '#fd7e14' if results.get('overall_suspicion', 0) <= 85 else '#dc3545'}">
                 {results.get('overall_suspicion', 0)}%
             </h1>
-            <p>Уверенность анализа: 
+            <p>Полнота и надёжность данных: 
                 <span class="confidence-badge confidence-{
             'high' if results.get('confidence', 0) >= 80 else
             'medium' if results.get('confidence', 0) >= 60 else
@@ -6777,6 +7320,8 @@ class FileAnalyzer:
             test_names_map = {
                 'entropy': 'Энтропия',
                 'lsb_distribution': 'Распределение младших битов',
+                'lsb_chi_square': 'Парный χ²-тест LSB',
+                'rs_analysis': 'RS-анализ',
                 'noise_pattern': 'Шумовой паттерн',
                 'histogram': 'Гистограммный анализ',
                 'pixel_correlation': 'Корреляция пикселей',
@@ -6815,10 +7360,10 @@ class FileAnalyzer:
                     value_str = str(value)
 
                 html_content += f"""                <tr class="{row_class}">
-                    <td>{display_name}</td>
-                    <td>{value_str}</td>
-                    <td>{suspicion}%</td>
-                    <td>{interpretation}</td>
+                    <td>{escape(str(display_name))}</td>
+                    <td>{escape(value_str)}</td>
+                    <td>{escape(str(suspicion))}%</td>
+                    <td>{escape(str(interpretation))}</td>
                 </tr>
 """
 
@@ -6851,14 +7396,14 @@ class FileAnalyzer:
 """
 
             for rec in results.get('recommendations', []):
-                html_content += f"                <li>{rec}</li>\n"
+                html_content += f"                <li>{escape(str(rec))}</li>\n"
 
             html_content += f"""            </ul>
         </div>
 
         <div class="footer">
-            <p>Отчет сгенерирован инструментом стеганализа | Версия: 2.1</p>
-            <p>я анализа: {results.get('analysis_time', 0):.2f} сек | Количество тестов: {results.get('test_count', 0)}</p>
+            <p>Отчет сгенерирован инструментом стеганализа | Версия: {escape(VERSION)}</p>
+            <p>Время анализа: {results.get('analysis_time', 0):.2f} сек | Количество тестов: {results.get('test_count', 0)}</p>
         </div>
     </div>
 </body>
@@ -6894,8 +7439,10 @@ class FileAnalyzer:
                     value = test_data.get('value', '')
                     suspicion = test_data.get('suspicion_level', 0)
                     interpretation = test_data.get('interpretation', '')
-                    details = json.dumps(test_data.get('details', {}), ensure_ascii=False)[
-                              :200]  # Обрезаем для компактности
+                    details = json.dumps(
+                        test_data.get('details', {}), ensure_ascii=False, default=str
+                    )[
+                        :200]  # Обрезаем для компактности
 
                     writer.writerow([test_name, value, suspicion, interpretation, details])
 
@@ -6960,6 +7507,140 @@ class FileAnalyzer:
         except Exception as e:
             print(f"Ошибка при экспорте TXT отчета: {str(e)}")
             return False
+
+    @staticmethod
+    def parse_pe_header(path: str) -> Dict[str, Any]:
+        """Разбирает PE/COFF-заголовок с проверкой границ и размеров.
+
+        Возвращает только фактические поля файла. Отсутствие флагов защиты и
+        подозрительные секции отражаются как предупреждения, а не как вердикт
+        «вредоносный». Подпись Authenticode здесь не проверяется.
+        """
+        file_size = os.path.getsize(path)
+        machines = {
+            0x014c: "x86 (IMAGE_FILE_MACHINE_I386)",
+            0x8664: "x64 (IMAGE_FILE_MACHINE_AMD64)",
+            0x01c0: "ARM",
+            0x01c4: "ARMv7 (ARMNT)",
+            0xaa64: "ARM64",
+            0x0200: "IA64",
+        }
+        with open(path, 'rb') as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b'MZ':
+                raise ValueError("Файл не является PE-файлом: нет полного DOS-заголовка MZ")
+            pe_offset = struct.unpack_from('<I', dos, 60)[0]
+            if pe_offset < 64 or pe_offset + 24 > file_size:
+                raise ValueError(f"Некорректная или выходящая за границы файла ссылка PE: 0x{pe_offset:X}")
+            f.seek(pe_offset)
+            if f.read(4) != b'PE\x00\x00':
+                raise ValueError("Некорректная PE-сигнатура")
+            coff = f.read(20)
+            if len(coff) < 20:
+                raise ValueError("Усечённый COFF-заголовок")
+            machine, num_sections, timestamp, ptr_symbols, num_symbols, opt_size, characteristics = \
+                struct.unpack('<HHIIIHH', coff)
+            if num_sections > 96:
+                raise ValueError(f"Недопустимо большое количество секций: {num_sections}")
+            optional_offset = f.tell()
+            if opt_size < 2 or optional_offset + opt_size > file_size:
+                raise ValueError("Размер Optional Header выходит за границы файла")
+            if optional_offset + opt_size + num_sections * 40 > file_size:
+                raise ValueError("Таблица секций выходит за границы файла")
+            optional = f.read(opt_size)
+            if len(optional) != opt_size:
+                raise ValueError("Усечённый Optional Header")
+            magic = struct.unpack_from('<H', optional, 0)[0]
+            is_pe32_plus = magic == 0x20b
+            expected_min = 112 if is_pe32_plus else 96
+            if magic not in (0x10b, 0x20b):
+                raise ValueError(f"Неподдерживаемый Magic Optional Header: 0x{magic:04X} (ожидается PE32/PE32+)")
+            if opt_size < expected_min:
+                raise ValueError(f"Optional Header короче обязательного для PE: {opt_size} < {expected_min}")
+            entry_rva = struct.unpack_from('<I', optional, 16)[0]
+            image_base = struct.unpack_from('<Q' if is_pe32_plus else '<I', optional, 24 if is_pe32_plus else 28)[0]
+            subsystem, dll_characteristics = struct.unpack_from('<HH', optional, 68)
+            num_rva_sizes = struct.unpack_from('<I', optional, 108 if is_pe32_plus else 92)[0]
+            dirs_offset = 112 if is_pe32_plus else 96
+            directories = []
+            if num_rva_sizes:
+                count = min(num_rva_sizes, 16, max(0, (opt_size - dirs_offset) // 8))
+                for i in range(count):
+                    rva, size = struct.unpack_from('<II', optional, dirs_offset + i * 8)
+                    directories.append((rva, size))
+            has_certificate = len(directories) > 4 and directories[4][0] > 0 and directories[4][1] > 0
+            certificate_valid_range = False
+            if has_certificate:
+                cert_offset, cert_size = directories[4]
+                certificate_valid_range = cert_offset + cert_size <= file_size and cert_size >= 8
+            sections = []
+            warnings = []
+            for _ in range(num_sections):
+                raw = f.read(40)
+                if len(raw) < 40:
+                    raise ValueError("Усечённая таблица секций")
+                name = raw[:8].split(b'\0', 1)[0].decode('ascii', errors='replace')
+                virtual_size, virtual_addr, raw_size, raw_addr = struct.unpack_from('<IIII', raw, 8)
+                section_characteristics = struct.unpack_from('<I', raw, 36)[0]
+                flags = []
+                if section_characteristics & 0x20000000:
+                    flags.append('EXECUTE')
+                if section_characteristics & 0x40000000:
+                    flags.append('READ')
+                if section_characteristics & 0x80000000:
+                    flags.append('WRITE')
+                if section_characteristics & 0x20:
+                    flags.append('CODE')
+                if section_characteristics & 0x40:
+                    flags.append('INITIALIZED_DATA')
+                if section_characteristics & 0x80:
+                    flags.append('UNINITIALIZED_DATA')
+                section = {
+                    'name': name, 'virtual_size': virtual_size, 'virtual_addr': virtual_addr,
+                    'raw_size': raw_size, 'raw_addr': raw_addr, 'characteristics': section_characteristics,
+                    'flags': flags, 'executable': bool(section_characteristics & 0x20000000),
+                    'writable': bool(section_characteristics & 0x80000000),
+                }
+                sections.append(section)
+                if raw_size and raw_addr + raw_size > file_size:
+                    warnings.append(f"Секция {name}: данные выходят за конец файла")
+                if section['executable'] and section['writable']:
+                    warnings.append(f"Секция {name} одновременно исполняемая и записываемая (W+X)")
+                if raw_addr + raw_size > file_size:
+                    section['raw_truncated'] = True
+
+            mapped = [s for s in sections
+                      if s['virtual_addr'] <= entry_rva < s['virtual_addr'] + max(s['virtual_size'], s['raw_size'], 1)]
+            entry_section = mapped[0]['name'] if mapped else None
+            if entry_rva and not mapped:
+                warnings.append("Точка входа не попадает ни в одну секцию")
+            elif mapped and not any(s['executable'] for s in mapped):
+                warnings.append("Секция точки входа не помечена как исполняемая")
+            if not num_sections:
+                warnings.append("В файле нет секций")
+            if not (dll_characteristics & 0x0100):
+                warnings.append("Флаг NX/DEP (DllCharacteristics IMAGE_DLLCHARACTERISTICS_NX_COMPAT) не установлен")
+            if not (dll_characteristics & 0x0040):
+                warnings.append("Флаг ASLR (DYNAMIC_BASE) не установлен")
+            if timestamp == 0 or timestamp > time.time() + 86400:
+                warnings.append("Timestamp отсутствует или находится в будущем (возможна воспроизводимая/подменённая сборка)")
+            if has_certificate and not certificate_valid_range:
+                warnings.append("Таблица сертификатов Authenticode указана, но её диапазон не выходит за пределы корректных данных")
+            return {
+                'file_size': file_size, 'pe_offset': pe_offset, 'machine': machine,
+                'machine_name': machines.get(machine, f"Unknown (0x{machine:04X})"),
+                'num_sections': num_sections, 'timestamp': timestamp,
+                'ptr_symbols': ptr_symbols, 'num_symbols': num_symbols, 'optional_size': opt_size,
+                'characteristics': characteristics, 'executable_image': bool(characteristics & 0x0002),
+                'is_dll': bool(characteristics & 0x2000), 'magic': magic,
+                'is_pe32_plus': is_pe32_plus, 'optional_offset': optional_offset,
+                'entry_rva': entry_rva, 'entry_section': entry_section, 'image_base': image_base,
+                'subsystem': subsystem, 'dll_characteristics': dll_characteristics,
+                'has_nx': bool(dll_characteristics & 0x0100), 'has_aslr': bool(dll_characteristics & 0x0040),
+                'has_cfg': bool(dll_characteristics & 0x4000), 'has_certificate': has_certificate,
+                'certificate_valid_range': certificate_valid_range, 'directories': directories,
+                'sections': sections, 'warnings': warnings,
+            }
 
 
 # ───────────────────────────────────────────────
@@ -7416,6 +8097,10 @@ class AnalysisTab:
 
     def toggle_mode(self):
         """Переключает между одиночным анализом и сравнением файлов"""
+        if self._analysis_active():
+            self.mode_var.set("compare" if self.comparison_mode else "single")
+            messagebox.showwarning("⏳ Анализ выполняется", "Дождитесь завершения или отмените текущий анализ.")
+            return
         if self.mode_var.get() == "compare":
             self.single_file_frame.pack_forget()
             self.compare_frame.pack(fill=tk.X, pady=(0, 10))
@@ -7431,6 +8116,9 @@ class AnalysisTab:
 
     def select_file(self):
         """Выбирает первый файл для анализа"""
+        if self._analysis_active():
+            messagebox.showwarning("⏳ Анализ выполняется", "Дождитесь завершения или отмените текущий анализ.")
+            return
         file_path = filedialog.askopenfilename(
             title="Выберите файл для анализа",
             filetypes=SUPPORTED_FORMATS,
@@ -7446,6 +8134,9 @@ class AnalysisTab:
 
     def select_second_file(self):
         """Выбирает второй файл для сравнения"""
+        if self._analysis_active():
+            messagebox.showwarning("⏳ Анализ выполняется", "Дождитесь завершения или отмените текущий анализ.")
+            return
         file_path = filedialog.askopenfilename(
             title="Выберите второй файл для сравнения",
             filetypes=SUPPORTED_FORMATS,
@@ -7459,6 +8150,9 @@ class AnalysisTab:
 
     def clear_file(self):
         """Очищает выбранные файлы"""
+        if self._analysis_active():
+            messagebox.showwarning("⏳ Анализ выполняется", "Дождитесь завершения или отмените текущий анализ.")
+            return
         self.file_path.set("")
         self.second_file_path.set("")
         self.analyze_button.config(state="disabled")
@@ -7491,25 +8185,39 @@ class AnalysisTab:
         except Exception as e:
             self.display_error(f"Ошибка при отображении информации о файле: {str(e)}")
 
+    def _analysis_active(self):
+        thread = getattr(self, "analysis_thread", None)
+        if thread is not None and not thread.is_alive():
+            # Завершившийся поток больше не блокирует новый запуск.
+            self.analysis_thread = None
+            return False
+        return bool(thread)
+
     def start_analysis(self):
         """Запускает анализ файла"""
-        if self.comparison_mode:
-            if not self.file_path.get() or not self.second_file_path.get():
+        if self._analysis_active():
+            messagebox.showwarning("⏳ Анализ выполняется", "Дождитесь завершения или отмените текущий анализ.")
+            return
+        comparison_mode = self.comparison_mode
+        file1 = self.file_path.get()
+        file2 = self.second_file_path.get()
+        if comparison_mode:
+            if not file1 or not file2:
                 messagebox.showwarning("⚠️ Предупреждение", "Выберите оба файла для сравнения")
                 return
-            if not os.path.exists(self.file_path.get()) or not os.path.exists(self.second_file_path.get()):
+            if not os.path.exists(file1) or not os.path.exists(file2):
                 messagebox.showerror("❌ Ошибка", "Один или оба файла не найдены")
                 return
         else:
-            if not self.file_path.get():
+            if not file1:
                 messagebox.showwarning("⚠️ Предупреждение", "Сначала выберите файл для анализа")
                 return
-            if not os.path.exists(self.file_path.get()):
+            if not os.path.exists(file1):
                 messagebox.showerror("❌ Ошибка", "Файл не найден")
                 return
 
-        # Сбрасываем флаг отмены
-        self.cancel_event.clear()
+        # Новый Event на каждый запуск: отмена никогда не затрагивает чужой запуск.
+        self.cancel_event = threading.Event()
 
         # Обновляем UI
         self.analyze_button.config(state="disabled")
@@ -7518,23 +8226,35 @@ class AnalysisTab:
         self.status_label.config(text="⏳ Начало анализа...")
 
         # Запускаем анализ в отдельном потоке
-        self.analysis_thread = threading.Thread(target=self.run_analysis, daemon=True)
+        self.analysis_thread = threading.Thread(
+            target=self.run_analysis,
+            args=(comparison_mode, file1, file2, self.cancel_event),
+            daemon=True
+        )
         self.analysis_thread.start()
 
-    def run_analysis(self):
+    def run_analysis(self, comparison_mode, file_path, second_file_path, cancel_event):
         """Выполняет анализ в отдельном потоке"""
         try:
-            if self.comparison_mode:
-                # Анализ двух файлов для сравнения
-                file1 = self.file_path.get()
-                file2 = self.second_file_path.get()
+            def report_progress(percent, message, offset=0.0, span=100.0):
+                if cancel_event.is_set():
+                    return
+                scaled = max(0.0, min(100.0, offset + float(percent) * span / 100.0))
+                self.update_ui(lambda value=scaled, text=message: self._analysis_progress_ui(value, text))
 
-                results1 = FileAnalyzer.analyze_file_for_stego(file1, self.cancel_event)
-                if self.cancel_event.is_set():
+            if comparison_mode:
+                # Анализ двух файлов для сравнения
+                results1 = FileAnalyzer.analyze_file_for_stego(
+                    file_path, cancel_event, lambda p, m: report_progress(p, m, 0.0, 50.0)
+                )
+                if cancel_event.is_set():
                     raise InterruptedError("Анализ отменен пользователем")
 
-                results2 = FileAnalyzer.analyze_file_for_stego(file2, self.cancel_event)
-                if self.cancel_event.is_set():
+                report_progress(0, "Анализ второго файла", 50.0, 100.0)
+                results2 = FileAnalyzer.analyze_file_for_stego(
+                    second_file_path, cancel_event, lambda p, m: report_progress(p, m, 50.0, 50.0)
+                )
+                if cancel_event.is_set():
                     raise InterruptedError("Анализ отменен пользователем")
 
                 # Объединяем результаты для сравнения
@@ -7550,28 +8270,37 @@ class AnalysisTab:
                 self.update_ui(lambda: self.display_comparison_results(combined_results))
             else:
                 # Анализ одного файла
-                file_path = self.file_path.get()
-
                 # Проверяем существование файла
                 if not os.path.exists(file_path):
                     self.update_ui(lambda: messagebox.showerror("❌ Ошибка", "Файл не найден"))
                     return
 
                 # Выполняем анализ
-                results = FileAnalyzer.analyze_file_for_stego(file_path, self.cancel_event)
+                results = FileAnalyzer.analyze_file_for_stego(
+                    file_path, cancel_event, lambda p, m: report_progress(p, m)
+                )
 
                 # Обновляем UI с результатами
                 self.update_ui(lambda: self.display_results(results))
         except InterruptedError:
             self.update_ui(lambda: self.status_label.config(text="⛔ Анализ отменен"))
         except Exception as e:
-            self.update_ui(lambda: self.display_error(f"Ошибка при анализе: {str(e)}"))
+            error_message = f"Ошибка при анализе: {str(e)}"
+            self.update_ui(lambda message=error_message: self.display_error(message))
         finally:
             self.update_ui(lambda: self.restore_buttons())
 
     def update_ui(self, callback):
-        """Обновляет UI из потока"""
-        self.app.root.after(0, callback)
+        """Обновляет UI из потока только через главный цикл приложения."""
+        return self.app._post_to_ui(callback)
+
+    def _analysis_progress_ui(self, percent: float, message: str = ""):
+        """Обновляет прогресс только в главном потоке."""
+        if self.app._closing:
+            return
+        self.progress_var.set(max(0.0, min(100.0, float(percent))))
+        if message:
+            self.status_label.config(text=f"⏳ {message}... {percent:.0f}%")
 
     def display_results(self, results: dict):
         """Отображает результаты анализа одного файла"""
@@ -7615,6 +8344,7 @@ class AnalysisTab:
         tests = results.get('tests', {})
         test_order = [
             'entropy', 'lsb_distribution', 'pairwise_statistics', 'block_entropy',
+            'lsb_chi_square', 'rs_analysis',
             'pixel_correlation', 'gradient_analysis', 'frequency_domain',
             'texture_analysis', 'wavelet_analysis', 'noise_pattern', 'histogram',
             'color_correlation', 'jpeg_artifacts', 'spectral_analysis'
@@ -7630,6 +8360,8 @@ class AnalysisTab:
             # Форматируем название теста
             test_names = {
                 'entropy': 'Энтропия',
+                'lsb_chi_square': 'Парный χ²-тест LSB',
+                'rs_analysis': 'RS-анализ',
                 'lsb_distribution': 'Распределение младших битов',
                 'noise_pattern': 'Шумовой паттерн',
                 'histogram': 'Гистограммный анализ',
@@ -7702,6 +8434,7 @@ class AnalysisTab:
         analysis_time = results.get('analysis_time', 0)
         test_count = results.get('test_count', 0)
         self.status_label.config(text=f"✅ Анализ завершен за {analysis_time:.1f} сек ({test_count} тестов)")
+        self.progress_var.set(100)
 
         # Записываем в лог
         self.app.log_manager.add_entry(
@@ -7717,11 +8450,67 @@ class AnalysisTab:
         )
 
     def display_comparison_results(self, results: dict):
-        """Отображает результаты сравнения двух файлов"""
-        # Для краткости реализация сравнения опущена, но сохранена структура
-        # В полной версии здесь будет отображение разницы в метриках между файлами
-        messagebox.showinfo("ℹ️ Информация", "Режим сравнения файлов будет доступен в следующей версии")
-        self.restore_buttons()
+        """Отображает детали первого файла и сводку сравнения со вторым."""
+        first = results.get("file1", {})
+        second = results.get("file2", {})
+        if first.get("status") == "error" or second.get("status") == "error":
+            errors = [item.get("message", "неизвестная ошибка") for item in (first, second)
+                      if item.get("status") == "error"]
+            messagebox.showerror("❌ Ошибка анализа", "\n".join(errors))
+            self.status_label.config(text="❌ Не удалось сравнить файлы")
+            return
+
+        # Показываем полный отчёт по первому файлу (графики, тесты, экспорт).
+        self.display_results(first)
+        comparison = results.get("comparison", {})
+        s1 = first.get("overall_suspicion", 0)
+        s2 = second.get("overall_suspicion", 0)
+        diff = comparison.get("suspicion_diff", s1 - s2)
+        name1 = os.path.basename(self.file_path.get())
+        name2 = os.path.basename(self.second_file_path.get())
+        self.recommendations_text.config(state="normal")
+        self.recommendations_text.insert(
+            tk.END,
+            f"\n📊 Сравнение файлов:\n"
+            f"  1. {name1}: подозрительность {s1}%\n"
+            f"  2. {name2}: подозрительность {s2}%\n"
+            f"  Разница: {diff:+g} п.п.\n"
+        )
+        changed = sorted(
+            ((name, value) for name, value in comparison.get("test_differences", {}).items()
+             if value),
+            key=lambda item: abs(item[1]), reverse=True
+        )[:5]
+        if changed:
+            self.recommendations_text.insert(tk.END, "  Наибольшие расхождения по тестам:\n")
+            for name, value in changed:
+                display_name = {
+                    'entropy': 'Энтропия', 'lsb_distribution': 'Распределение младших битов',
+                    'lsb_chi_square': 'Парный χ²-тест LSB', 'rs_analysis': 'RS-анализ',
+                    'pairwise_statistics': 'Статистика пар пикселей',
+                    'block_entropy': 'Энтропия по блокам',
+                    'pixel_correlation': 'Корреляция пикселей',
+                    'gradient_analysis': 'Анализ градиентов',
+                    'frequency_domain': 'Частотный спектр (DCT)',
+                    'texture_analysis': 'Текстурные признаки (GLCM)',
+                    'wavelet_analysis': 'Вейвлет-анализ', 'noise_pattern': 'Шумовой паттерн',
+                    'histogram': 'Гистограммный анализ',
+                    'color_correlation': 'Корреляция цветовых каналов',
+                    'jpeg_artifacts': 'Артефакты JPEG', 'spectral_analysis': 'Спектральный анализ',
+                }.get(name, name)
+                self.recommendations_text.insert(tk.END, f"    • {display_name}: {value:+g} п.п.\n")
+        self.recommendations_text.config(state="disabled")
+        self.status_label.config(
+            text=f"✅ Сравнение завершено: {s1}% против {s2}% (разница {diff:+g} п.п.)"
+        )
+        self.progress_var.set(100)
+        self.app.log_manager.add_entry("compare", "success", {
+            "file1": self.file_path.get(),
+            "file2": self.second_file_path.get(),
+            "suspicion1": s1,
+            "suspicion2": s2,
+            "suspicion_diff": diff,
+        })
 
     def compare_results(self, results1: dict, results2: dict) -> dict:
         """Сравнивает результаты двух анализов"""
@@ -7848,19 +8637,37 @@ class AnalysisTab:
             return
 
         noise_data = tests['noise_pattern']['details']
+        std_dev = float(noise_data.get('std_deviation', 0.0) or 0.0)
+        noise_values = np.asarray(noise_data.get('noise_map', []), dtype=np.float64).ravel()
+        noise_values = noise_values[np.isfinite(noise_values)]
+
+        if noise_values.size == 0 or not np.isfinite(std_dev) or std_dev <= 1e-12 or np.ptp(noise_values) <= 1e-12:
+            self.current_plots.pop('noise', None)
+            ttk.Label(
+                self.noise_frame,
+                text="Шум отсутствует или данных недостаточно (σ = 0): гистограмма не строится",
+                font=("Segoe UI", 10),
+                style="Secondary.TLabel"
+            ).pack(padx=20, pady=20)
+            return
 
         # Создаем фигуру
         fig = Figure(figsize=(6, 4), dpi=100)
         ax = fig.add_subplot(111)
 
-        # Генерируем данные для визуализации нормального распределения
-        x = np.linspace(-5, 5, 200)
-        std_dev = noise_data.get('std_deviation', 1.0)
-        y = np.exp(-0.5 * (x / std_dev) ** 2) / (std_dev * np.sqrt(2 * np.pi))
-
-        # Рисуем график
-        ax.plot(x, y, color=self.colors["accent"], linewidth=2.5, label=f'σ = {std_dev:.2f}')
-        ax.fill_between(x, y, color=self.colors["accent"], alpha=0.3)
+        # Эмпирическая гистограмма фактических остатков (шум = изображение − blur).
+        if noise_values.size > 300000:
+            step = max(1, noise_values.size // 300000)
+            histogram_values = noise_values[::step]
+        else:
+            histogram_values = noise_values
+        ax.hist(histogram_values, bins=60, density=True, color=self.colors["accent"],
+                alpha=0.45, edgecolor=self.colors["border"], linewidth=0.4,
+                label='Фактические шумовые остатки')
+        # Гауссиана в тех же единицах и на том же диапазоне — для сравнения.
+        x = np.linspace(float(noise_values.min()), float(noise_values.max()), 240)
+        y = np.exp(-0.5 * ((x - float(noise_data.get('mean', 0.0))) / std_dev) ** 2) / (std_dev * np.sqrt(2 * np.pi))
+        ax.plot(x, y, color='#ff7b72', linewidth=2.0, label=f'Гауссиана (σ = {std_dev:.2f})')
 
         # Добавляем вертикальные линии для стандартных отклонений
         for i in range(1, 4):
@@ -7868,7 +8675,7 @@ class AnalysisTab:
             ax.axvline(-i * std_dev, color='red', linestyle='--', alpha=0.3, linewidth=1)
 
         # Добавляем подписи осей
-        ax.set_xlabel('Нормализованная амплитуда шума', color=self.colors["text"], fontsize=10)
+        ax.set_xlabel('Амплитуда шумовых остатков (уровни яркости)', color=self.colors["text"], fontsize=10)
         ax.set_ylabel('Плотность вероятности', color=self.colors["text"], fontsize=10)
         ax.set_title(f'Анализ шумового распределения (σ = {std_dev:.2f})',
                      color=self.colors["accent"], fontsize=12, fontweight='bold')
@@ -8093,7 +8900,7 @@ class AnalysisTab:
         ax1.set_xlabel('Коэффициент корреляции', color=self.colors["text"], fontsize=10)
         ax1.set_title('Корреляция соседних пикселей',
                       color=self.colors["accent"], fontsize=12, fontweight='bold')
-        ax1.set_xlim(-0.2, 1.05)
+        ax1.set_xlim(-1.05, 1.05)
         ax1.grid(True, linestyle='--', alpha=0.3, color=self.colors["text_secondary"], axis='x')
         ax1.tick_params(colors=self.colors["text"], labelsize=9)
         ax1.legend(loc='lower right', fontsize=8, facecolor=self.colors["card"], edgecolor=self.colors["border"])
@@ -8103,21 +8910,19 @@ class AnalysisTab:
 
         # Создаем векторное представление для визуализации направлений корреляции
         angles = [0, np.pi / 2, np.pi / 4]  # Горизонтальное, вертикальное, диагональное
+        # Сохраняем знак и реальный масштаб: отрицательная корреляция
+        # направлена противоположно, а не превращается в положительную.
         correlations = [
-            abs(corr_data.get('horizontal_corr', 0.0)),
-            abs(corr_data.get('vertical_corr', 0.0)),
-            abs(corr_data.get('diagonal_corr', 0.0))
+            float(corr_data.get('horizontal_corr', 0.0) or 0.0),
+            float(corr_data.get('vertical_corr', 0.0) or 0.0),
+            float(corr_data.get('diagonal_corr', 0.0) or 0.0)
         ]
-
-        # Нормализуем для визуализации
-        max_corr = max(correlations) if correlations else 1.0
-        correlations_norm = [c / max_corr if max_corr > 0 else 0 for c in correlations]
 
         # Рисуем векторы
         origin = np.array([[0, 0, 0], [0, 0, 0]])
         directions = np.array([
-            [correlations_norm[0], 0, correlations_norm[2] * np.cos(np.pi / 4)],
-            [0, correlations_norm[1], correlations_norm[2] * np.sin(np.pi / 4)]
+            [correlations[0], 0, correlations[2] * np.cos(np.pi / 4)],
+            [0, correlations[1], correlations[2] * np.sin(np.pi / 4)]
         ])
 
         colors_vec = ['#17a2b8', '#6f42c1', '#fd7e14']
@@ -8127,14 +8932,16 @@ class AnalysisTab:
             ax2.arrow(0, 0, directions[0][i], directions[1][i],
                       head_width=0.05, head_length=0.05, fc=colors_vec[i], ec=colors_vec[i],
                       linewidth=2.5, alpha=0.9, length_includes_head=True)
-            # Добавляем метку
-            ax2.text(directions[0][i] * 1.15, directions[1][i] * 1.15,
-                     f'{labels_vec[i]}\n({correlations[i]:.2f})',
+            # Добавляем метку со знаком; у нулевого вектора — возле начала координат.
+            text_x = directions[0][i] * 1.15 if abs(correlations[i]) > 1e-9 else 0.08
+            text_y = directions[1][i] * 1.15 if abs(correlations[i]) > 1e-9 else 0.08 * (i + 1)
+            ax2.text(text_x, text_y,
+                     f'{labels_vec[i]}\n({correlations[i]:+.2f})',
                      fontsize=8, ha='center', va='center',
                      bbox=dict(boxstyle='round,pad=0.3', facecolor=colors_vec[i], alpha=0.3))
 
-        ax2.set_xlim(-0.2, 1.2)
-        ax2.set_ylim(-0.2, 1.2)
+        ax2.set_xlim(-1.2, 1.2)
+        ax2.set_ylim(-1.2, 1.2)
         ax2.set_aspect('equal')
         ax2.grid(True, linestyle='--', alpha=0.3, color=self.colors["text_secondary"])
         ax2.set_xlabel('X направление', color=self.colors["text"], fontsize=9)
@@ -8532,9 +9339,11 @@ class AnalysisTab:
 
     def restore_buttons(self):
         """Восстанавливает состояние кнопок после завершения анализа"""
+        # Callback из finally выполняется, пока рабочий поток ещё жив.
+        # Не обнуляем ссылку преждевременно, иначе можно запустить второй
+        # анализ параллельно; _analysis_active очистит её после выхода потока.
         self.analyze_button.config(state="normal")
         self.cancel_button.config(state="disabled")
-        self.progress_var.set(100)
 
     def cancel_analysis(self):
         """Отменяет текущий анализ"""
@@ -8563,32 +9372,111 @@ class AnalysisTab:
 # ───────────────────────────────────────────────
 # 🎨КЛАСС ПРОВЕРКИ ПАРОЛЯ
 # ───────────────────────────────────────────────
-PASSWORD_FILE = "password_pro.json"
+def _user_data_directory() -> str:
+    """Каталог приватных данных пользователя (не рядом с контейнерами)."""
+    override = os.environ.get("OCCULTO_USER_DATA_DIR", "").strip()
+    if override:
+        directory = os.path.abspath(os.path.expanduser(override))
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        directory = os.path.join(os.environ["LOCALAPPDATA"], "OccultoNG")
+    else:
+        directory = os.path.join(os.path.expanduser("~"), ".occultong")
+    os.makedirs(directory, exist_ok=True)
+    return directory
 
 
-def hash_password(password: str, salt: bytes = None):
+def _secure_temp_directory() -> str:
+    """Отдельный каталог для извлечённых бинарных данных."""
+    directory = os.path.join(_user_data_directory(), "tmp")
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
+def _cleanup_stale_temp_files(max_age_seconds: int = 24 * 60 * 60) -> None:
+    """Удаляет только старые файлы из собственного temp-каталога."""
+    try:
+        cutoff = time.time() - max(0, int(max_age_seconds))
+        with os.scandir(_secure_temp_directory()) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+
+def _password_file_path() -> str:
+    """Путь к хешу входа в каталоге данных пользователя, а не рядом с контейнерами."""
+    directory = _user_data_directory()
+    return os.path.join(directory, "password_pro.json")
+
+
+PASSWORD_FILE = _password_file_path()
+PASSWORD_HASH_ITERATIONS = 600_000
+
+
+def hash_password(password: str, salt: bytes = None, iterations: int = PASSWORD_HASH_ITERATIONS):
+    if not isinstance(password, str):
+        raise TypeError("Пароль должен быть строкой")
     if salt is None:
-        salt = os.urandom(16)
+        salt = secrets.token_bytes(16)
     pwd_hash = hashlib.pbkdf2_hmac(
         'sha256',
         password.encode('utf-8'),
         salt,
-        100000  # количество итераций
+        int(iterations)
     )
     return base64.b64encode(salt).decode('utf-8'), base64.b64encode(pwd_hash).decode('utf-8')
 
 
-def save_password(salt_b64, pwd_hash_b64):
-    with open(PASSWORD_FILE, "w") as f:
-        json.dump({"salt": salt_b64, "hash": pwd_hash_b64}, f)
+def save_password(salt_b64, pwd_hash_b64, iterations: int = PASSWORD_HASH_ITERATIONS):
+    """Атомарная запись хеша входа; сам пароль на диск не записывается."""
+    global PASSWORD_FILE
+    if not os.path.isabs(PASSWORD_FILE):
+        PASSWORD_FILE = os.path.abspath(PASSWORD_FILE)
+    target = os.path.abspath(PASSWORD_FILE)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    temp_path = f"{target}.{secrets.token_hex(8)}.tmp"
+    record = {"salt": salt_b64, "hash": pwd_hash_b64, "iterations": int(iterations), "kdf": "pbkdf2-hmac-sha256"}
+    try:
+        with open(temp_path, "x", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(temp_path, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        except OSError:
+            pass
 
 
 def load_password():
     if not os.path.exists(PASSWORD_FILE):
         return None
-    with open(PASSWORD_FILE, "r") as f:
+    with open(PASSWORD_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
     return data["salt"], data["hash"]
+
+
+def _load_password_iterations() -> int:
+    """Старые файлы без поля iterations использовали 100 000 итераций."""
+    try:
+        with open(PASSWORD_FILE, "r", encoding="utf-8") as f:
+            value = int(json.load(f).get("iterations", 100_000))
+        return value if 1_000 <= value <= 10_000_000 else 100_000
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 100_000
 
 
 class ModernPasswordDialog:
@@ -8606,6 +9494,9 @@ class ModernPasswordDialog:
         self.root = root
         self.colors = theme_colors
         self.password_correct = False
+        self._checking = False
+        self._closed = False
+        self._after_ids = set()
         # Создаем модальное окно
         self.dialog = tk.Toplevel(root)
         self.dialog.title("🔐 Аутентификация")
@@ -8857,12 +9748,44 @@ class ModernPasswordDialog:
         self.password_entry.bind("<FocusIn>", on_entry_focus_in)
         self.password_entry.bind("<FocusOut>", on_entry_focus_out)
 
+    def _schedule(self, delay, callback):
+        """Планирует callback, который отменяется при закрытии окна."""
+        holder = {}
+
+        def run():
+            self._after_ids.discard(holder.get("id"))
+            if self._closed:
+                return
+            try:
+                if self.dialog.winfo_exists():
+                    callback()
+            except tk.TclError:
+                pass
+
+        after_id = self.dialog.after(delay, run)
+        holder["id"] = after_id
+        self._after_ids.add(after_id)
+        return after_id
+
+    def _finish_success(self):
+        self._closed = True
+        for after_id in list(self._after_ids):
+            try:
+                self.dialog.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        self._after_ids.clear()
+        try:
+            self.dialog.destroy()
+        except tk.TclError:
+            pass
+
     def bind_events(self):
         """Связывает события клавиатуры"""
         self.dialog.bind("<Return>", lambda e: self.check_password())
         self.dialog.bind("<Escape>", lambda e: self.on_close())
         # Фокус на поле ввода
-        self.dialog.after(150, self.password_entry.focus_set)
+        self._schedule(150, self.password_entry.focus_set)
 
     def toggle_password_visibility(self):
         """Переключает видимость пароля"""
@@ -8884,7 +9807,7 @@ class ModernPasswordDialog:
         original_color = self.input_container.cget("highlightbackground")
         self.input_container.config(highlightbackground=self.colors["error"])
         # Возврат к исходному цвету через 1.5 секунды
-        self.dialog.after(1500, lambda: self.input_container.config(highlightbackground=original_color))
+        self._schedule(1500, lambda: self.input_container.config(highlightbackground=original_color))
 
     def shake_window(self):
         """Анимация встряхивания окна"""
@@ -8894,7 +9817,7 @@ class ModernPasswordDialog:
             if step > 0:
                 offset = 6 * direction
                 self.dialog.geometry(f"+{original_x + offset}+{self.dialog.winfo_y()}")
-                self.dialog.after(60, lambda: shake_step(step - 1, -direction))
+                self._schedule(60, lambda: shake_step(step - 1, -direction))
             else:
                 self.dialog.geometry(f"+{original_x}+{self.dialog.winfo_y()}")
 
@@ -8906,7 +9829,10 @@ class ModernPasswordDialog:
 
     def check_password(self):
         """Проверяет введенный пароль"""
-        entered = self.password_var.get().strip()
+        if self._checking:
+            return
+        # Не используем strip(): пробелы могут быть частью пароля.
+        entered = self.password_var.get()
         if not entered:
             self.show_error("⚠️ Пожалуйста, введите пароль")
             return
@@ -8914,10 +9840,11 @@ class ModernPasswordDialog:
             self.show_error("⚠️ Пароль должен содержать минимум 3 символа")
             return
         self.clear_error()
+        self._checking = True
         # Показываем индикатор загрузки
         self.show_loading()
         # Имитируем небольшую задержку для проверки пароля (для плавности UX)
-        self.dialog.after(350, lambda: self.verify_password(entered))
+        self._schedule(350, lambda: self.verify_password(entered))
 
     def show_loading(self):
         """Показывает индикатор загрузки"""
@@ -8930,6 +9857,7 @@ class ModernPasswordDialog:
 
     def hide_loading(self):
         """Скрывает индикатор загрузки"""
+        self._checking = False
         self.login_button.config(
             text="🔓 Войти",
             state="normal"
@@ -8943,25 +9871,35 @@ class ModernPasswordDialog:
             stored = load_password()
             if stored is None:
                 # Первый запуск - сохраняем пароль
+                if not isinstance(entered, str) or len(entered) < 8:
+                    self.hide_loading()
+                    self.show_error("❌ Пароль входа должен содержать минимум 8 символов.")
+                    return
                 salt_b64, pwd_hash_b64 = hash_password(entered)
                 save_password(salt_b64, pwd_hash_b64)
                 self.password_correct = True
                 self.show_success("✅ Пароль установлен успешно!")
-                self.dialog.after(1200, self.dialog.destroy)
+                self._schedule(1200, self._finish_success)
             else:
                 # Проверяем существующий пароль
                 salt_b64, pwd_hash_b64 = stored
                 salt = base64.b64decode(salt_b64)
-                _, entered_hash_b64 = hash_password(entered, salt)
-                if entered_hash_b64 == pwd_hash_b64:
+                old_iterations = _load_password_iterations()
+                _, entered_hash_b64 = hash_password(entered, salt, old_iterations)
+                stored_hash = base64.b64decode(pwd_hash_b64)
+                entered_hash = base64.b64decode(entered_hash_b64)
+                if secrets.compare_digest(entered_hash, stored_hash):
+                    if old_iterations < PASSWORD_HASH_ITERATIONS:
+                        new_salt, new_hash = hash_password(entered)
+                        save_password(new_salt, new_hash)
                     self.password_correct = True
                     self.show_success("✅ Добро пожаловать в ØccultoNG Pro!")
-                    self.dialog.after(900, self.dialog.destroy)
+                    self._schedule(900, self._finish_success)
                 else:
                     self.hide_loading()
                     self.show_error("❌ Неверный пароль. Попробуйте еще раз.")
                     self.password_var.set("")
-                    self.dialog.after(100, self.password_entry.focus_set)
+                    self._schedule(100, self.password_entry.focus_set)
         except Exception as e:
             self.hide_loading()
             self.show_error(f"❌ Ошибка: {str(e)}")
@@ -8973,7 +9911,7 @@ class ModernPasswordDialog:
     def on_close(self):
         """Обработчик закрытия окна"""
         self.password_correct = False
-        self.dialog.destroy()
+        self._finish_success()
 
 
 # ───────────────────────────────────────────────
@@ -8998,6 +9936,74 @@ def _generate_rng(password: str, method: str) -> np.random.Generator:
 # 🧠 КЛАСС СТЕГО-МЕТОДОВ
 # ───────────────────────────────────────────────
 class AdvancedStego:
+    SECURE_MAGIC = b"ONG2"
+    SECURE_SALT_LEN = 16
+    SECURE_NONCE_LEN = 12
+    SECURE_TAG_LEN = 16
+    SECURE_KDF_ITERATIONS = 300_000
+    SECURE_OVERHEAD = 4 + SECURE_SALT_LEN + SECURE_NONCE_LEN + SECURE_TAG_LEN
+
+    @staticmethod
+    def _require_password(password: str) -> None:
+        if not isinstance(password, str) or not password:
+            raise ValueError("Для стеганографии необходим непустой пароль")
+
+    @staticmethod
+    def _secure_pack(data: bytes, password: str, method: str) -> bytes:
+        """AES-256-GCM + PBKDF2; метод привязан к AAD и не может быть подменён."""
+        AdvancedStego._require_password(password)
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ValueError("Секретное сообщение не может быть пустым")
+        salt = get_random_bytes(AdvancedStego.SECURE_SALT_LEN)
+        nonce = get_random_bytes(AdvancedStego.SECURE_NONCE_LEN)
+        key = PBKDF2(password.encode("utf-8"), salt, dkLen=32,
+                     count=AdvancedStego.SECURE_KDF_ITERATIONS, hmac_hash_module=SHA256)
+        cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        cipher.update(AdvancedStego.SECURE_MAGIC + method.encode("utf-8"))
+        ciphertext, tag = cipher.encrypt_and_digest(bytes(data))
+        return AdvancedStego.SECURE_MAGIC + salt + nonce + ciphertext + tag
+
+    @staticmethod
+    def _secure_unpack(blob: bytes, password: str, method: str) -> bytes:
+        """Расшифровать ONG2; при неверном пароле/изменении не раскрывать детали."""
+        if not isinstance(password, str) or not password:
+            raise ValueError("Не удалось расшифровать данные: неверный пароль или повреждение")
+        if not isinstance(blob, (bytes, bytearray)) or len(blob) < AdvancedStego.SECURE_OVERHEAD + 1:
+            raise ValueError("Повреждённый контейнер ONG2")
+        if blob[:4] != AdvancedStego.SECURE_MAGIC:
+            raise ValueError("Неподдерживаемая версия защищённого контейнера")
+        salt_start = 4
+        nonce_start = salt_start + AdvancedStego.SECURE_SALT_LEN
+        cipher_start = nonce_start + AdvancedStego.SECURE_NONCE_LEN
+        salt = blob[salt_start:nonce_start]
+        nonce = blob[nonce_start:cipher_start]
+        ciphertext = blob[cipher_start:-AdvancedStego.SECURE_TAG_LEN]
+        tag = blob[-AdvancedStego.SECURE_TAG_LEN:]
+        key = PBKDF2(password.encode("utf-8"), salt, dkLen=32,
+                     count=AdvancedStego.SECURE_KDF_ITERATIONS, hmac_hash_module=SHA256)
+        cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        cipher.update(AdvancedStego.SECURE_MAGIC + method.encode("utf-8"))
+        try:
+            return cipher.decrypt_and_verify(ciphertext, tag)
+        except (ValueError, KeyError):
+            raise ValueError("Не удалось расшифровать данные: неверный пароль или повреждение")
+
+    @staticmethod
+    def _pack_secure(data: bytes, password: str, method: str) -> bytes:
+        """Внешний совместимый заголовок ONG + аутентифицированный контейнер ONG2."""
+        secured = AdvancedStego._secure_pack(data, password, method)
+        return AdvancedStego._pack_data_with_header(secured)
+
+    @staticmethod
+    def _unpack_secure(full_bytes: bytes, password: str, method: str) -> bytes:
+        payload = AdvancedStego._unpack_data_with_header(full_bytes)
+        if payload[:4] != AdvancedStego.SECURE_MAGIC:
+            raise ValueError(
+                "Устаревший неаутентифицированный стего-контейнер не принимается; "
+                "повторно скройте сообщение в новой версии"
+            )
+        return AdvancedStego._secure_unpack(payload, password, method)
+
     @staticmethod
     def _pack_data_with_header(data: bytes) -> bytes:
         checksum = zlib.crc32(data).to_bytes(HEADER_CHECKSUM_LEN, 'big')
@@ -9074,120 +10080,120 @@ class AdvancedStego:
     @staticmethod
     def hide_lsb(container_path: str, data: bytes, password: str, output_path: str,
                  progress_callback=None, cancel_event=None):
-        try:
-            with Image.open(container_path) as img:
-                if img.mode not in ['RGB', 'RGBA']:
-                    img = img.convert('RGB')
-                pixels = np.array(img, dtype=np.uint8)
-                height, width, _ = pixels.shape
-                full_data = AdvancedStego._pack_data_with_header(data)
-                total_bits_needed = len(full_data) * 8
-                available_bits = height * width * 3
-                if total_bits_needed > available_bits:
-                    raise ValueError(f"Данные слишком велики для изображения. Максимум: {available_bits // 8} байт")
-                data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
-                pixels_flat = pixels.reshape(-1)
-                pixels_flat[:total_bits_needed] = (pixels_flat[:total_bits_needed] & 0xFE) | data_bits
-                for i in range(0, total_bits_needed, 1000):
-                    if progress_callback:
-                        progress_callback((i / total_bits_needed) * 100)
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("Операция отменена пользователем")
-                result_img = Image.fromarray(pixels)
-                result_img.save(output_path, format='PNG', optimize=True)
-                if progress_callback: progress_callback(100.0)
-        except Exception as e:
-            raise e
+        with Image.open(container_path) as img:
+            if img.mode not in ('RGB', 'RGBA'):
+                img = img.convert('RGB')
+            pixels = np.array(img, dtype=np.uint8)
+        height, width = pixels.shape[:2]
+        full_data = AdvancedStego._pack_secure(data, password, "lsb")
+        total_bits_needed = len(full_data) * 8
+        available_bits = height * width * 3
+        if total_bits_needed > available_bits:
+            raise ValueError(f"Данные слишком велики для изображения. Максимум: {available_bits // 8} байт")
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Операция отменена пользователем")
+        data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
+        # Меняем только младшие биты RGB; альфа-канал RGBA остаётся нетронутым.
+        rgb = pixels[:, :, :3].reshape(-1).copy()
+        rgb[:total_bits_needed] = (rgb[:total_bits_needed] & 0xFE) | data_bits
+        pixels[:, :, :3] = rgb.reshape(height, width, 3)
+        if progress_callback:
+            progress_callback(100.0)
+        Image.fromarray(pixels).save(output_path, format='PNG', optimize=True)
 
     @staticmethod
     def extract_lsb(image_path: str, password: str, progress_callback=None, cancel_event=None) -> bytes:
+        with Image.open(image_path) as img:
+            pixels = np.array(img.convert('RGB'), dtype=np.uint8)
+        pixels_flat = pixels.reshape(-1)
+        header_bits_needed = HEADER_FULL_LEN * 8
+        if pixels_flat.size < header_bits_needed:
+            raise ValueError("Недостаточно данных для заголовка.")
+        header_bytes = np.packbits(pixels_flat[:header_bits_needed] & 1).tobytes()
+        if header_bytes[:HEADER_MAGIC_LEN] != MAGIC_BYTES:
+            raise ValueError("Магические байты не найдены.")
+        data_len = int.from_bytes(header_bytes[HEADER_MAGIC_LEN + HEADER_CHECKSUM_LEN:HEADER_FULL_LEN], 'big')
+        if not (0 <= data_len <= (pixels_flat.size // 8)):
+            raise ValueError("Некорректная длина данных в заголовке.")
+        total_bits_to_extract = (HEADER_FULL_LEN + data_len) * 8
+        if pixels_flat.size < total_bits_to_extract:
+            raise ValueError("Недостаточно данных для извлечения полного сообщения.")
+        full_bytes = np.packbits(pixels_flat[:total_bits_to_extract] & 1).tobytes()
+        if progress_callback:
+            progress_callback(100.0)
+        return AdvancedStego._unpack_secure(full_bytes, password, "lsb")
+
+    @staticmethod
+    def inspect_lsb(image_path: str):
+        """Проверяет заголовок LSB без пароля; возвращает размер шифртекста или None."""
         try:
             with Image.open(image_path) as img:
-                if img.mode not in ['RGB', 'RGBA']:
-                    img = img.convert('RGB')
-                pixels = np.array(img)
-                pixels_flat = pixels.reshape(-1)
-                header_bits_needed = HEADER_FULL_LEN * 8
-                if pixels_flat.size < header_bits_needed:
-                    raise ValueError("Недостаточно данных для заголовка.")
-                header_bits = (pixels_flat[:header_bits_needed] & 1)
-                header_bytes = np.packbits(header_bits).tobytes()
-                if header_bytes[:HEADER_MAGIC_LEN] != MAGIC_BYTES:
-                    raise ValueError("Магические байты не найдены.")
-                data_len = int.from_bytes(header_bytes[HEADER_MAGIC_LEN + HEADER_CHECKSUM_LEN:HEADER_FULL_LEN], 'big')
-                if not (0 <= data_len <= (pixels.size // 8)):
-                    raise ValueError("Некорректная длина данных в заголовке.")
-                total_bits_to_extract = (HEADER_FULL_LEN + data_len) * 8
-                if pixels_flat.size < total_bits_to_extract:
-                    raise ValueError("Недостаточно данных для извлечения полного сообщения.")
-                all_bits = (pixels_flat[:total_bits_to_extract] & 1)
-                full_bytes = np.packbits(all_bits).tobytes()
-                if progress_callback: progress_callback(100.0)
-                return AdvancedStego._unpack_data_with_header(full_bytes)
-        except Exception as e:
-            raise e
+                pixels_flat = np.array(img.convert('RGB'), dtype=np.uint8).reshape(-1)
+            header_bits = HEADER_FULL_LEN * 8
+            if pixels_flat.size < header_bits:
+                return None
+            header = np.packbits(pixels_flat[:header_bits] & 1).tobytes()
+            if header[:HEADER_MAGIC_LEN] != MAGIC_BYTES:
+                return None
+            data_len = int.from_bytes(
+                header[HEADER_MAGIC_LEN + HEADER_CHECKSUM_LEN:HEADER_FULL_LEN], 'big'
+            )
+            total_bits = (HEADER_FULL_LEN + data_len) * 8
+            if not (0 < data_len <= pixels_flat.size // 8) or total_bits > pixels_flat.size:
+                return None
+            full_bytes = np.packbits(pixels_flat[:total_bits] & 1).tobytes()
+            payload = AdvancedStego._unpack_data_with_header(full_bytes)
+            if payload[:4] != AdvancedStego.SECURE_MAGIC or len(payload) <= AdvancedStego.SECURE_OVERHEAD:
+                return None
+            return len(payload) - AdvancedStego.SECURE_OVERHEAD
+        except (OSError, ValueError, IndexError):
+            return None
 
     # ---------- Adaptive-Noise ----------
     @staticmethod
     def hide_noise(container_path: str, data: bytes, password: str, output_path: str,
                    progress_callback=None, cancel_event=None):
-        try:
-            rng = _generate_rng(password, "noise")
-            with Image.open(container_path) as img:
-                if img.mode not in ['RGB', 'RGBA']:
-                    img = img.convert('RGB')
-                pixels = np.array(img, dtype=np.uint8)
-                full_data = AdvancedStego._pack_data_with_header(data)
-                total_bits_needed = len(full_data) * 8
-                if total_bits_needed > pixels.size:
-                    raise ValueError("Данные слишком велики для этого изображения.")
-                data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
-                indices = np.arange(pixels.size)
-                rng.shuffle(indices)
-                selected_indices = indices[:total_bits_needed]
-                pixels_flat = pixels.reshape(-1)
-                # *** ОПТИМИЗАЦИЯ: Вызов Numba-функции вместо цикла ***
-                AdvancedStego._embed_bits_numba(pixels_flat, selected_indices, data_bits)
-                # Обновление прогресса можно оставить, т.к. основная работа сделана
-                if progress_callback: progress_callback(100.0)
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("Операция отменена пользователем")
-                result_img = Image.fromarray(pixels)
-                # Для скорости можно использовать compress_level=1
-                result_img.save(output_path, format='PNG', compress_level=1)
-        except Exception as e:
-            raise e
+        AdvancedStego._require_password(password)
+        rng = _generate_rng(password, "noise")
+        with Image.open(container_path) as img:
+            pixels = np.array(img.convert('RGB'), dtype=np.uint8)
+        full_data = AdvancedStego._pack_secure(data, password, "noise")
+        total_bits_needed = len(full_data) * 8
+        if total_bits_needed > pixels.size:
+            raise ValueError("Данные слишком велики для этого изображения.")
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Операция отменена пользователем")
+        data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
+        indices = np.arange(pixels.size)
+        rng.shuffle(indices)
+        pixels_flat = pixels.reshape(-1)
+        AdvancedStego._embed_bits_numba(pixels_flat, indices[:total_bits_needed], data_bits)
+        if progress_callback:
+            progress_callback(100.0)
+        Image.fromarray(pixels).save(output_path, format='PNG', compress_level=1)
 
     @staticmethod
     def extract_noise(image_path: str, password: str, progress_callback=None, cancel_event=None) -> bytes:
-        try:
-            rng = _generate_rng(password, "noise")
-            with Image.open(image_path) as img:
-                if img.mode not in ['RGB', 'RGBA']:
-                    img = img.convert('RGB')
-                pixels = np.array(img)
-                indices = np.arange(pixels.size)
-                rng.shuffle(indices)
-                pixels_flat = pixels.reshape(-1)
-                header_bits_needed = HEADER_FULL_LEN * 8
-                header_indices = indices[:header_bits_needed]
-                # *** ОПТИМИЗАЦИЯ: Векторизованное извлечение ***
-                header_bits = (pixels_flat[header_indices] & 1)
-                header_bytes = np.packbits(header_bits).tobytes()
-                if header_bytes[:HEADER_MAGIC_LEN] != MAGIC_BYTES:
-                    raise ValueError("Магические байты не найдены.")
-                data_len = int.from_bytes(header_bytes[HEADER_MAGIC_LEN + HEADER_CHECKSUM_LEN:HEADER_FULL_LEN], 'big')
-                if not (0 <= data_len <= (pixels.size // 8)):
-                    raise ValueError("Некорректная длина данных.")
-                total_bits_needed = (HEADER_FULL_LEN + data_len) * 8
-                all_indices = indices[:total_bits_needed]
-                # *** ОПТИМИЗАЦИЯ: Векторизованное извлечение ***
-                extracted_bits = (pixels_flat[all_indices] & 1)
-                full_bytes = np.packbits(extracted_bits).tobytes()
-                if progress_callback: progress_callback(100.0)
-                return AdvancedStego._unpack_data_with_header(full_bytes)
-        except Exception as e:
-            raise e
+        rng = _generate_rng(password or "", "noise")
+        with Image.open(image_path) as img:
+            pixels = np.array(img.convert('RGB'), dtype=np.uint8)
+        indices = np.arange(pixels.size)
+        rng.shuffle(indices)
+        pixels_flat = pixels.reshape(-1)
+        header_bits_needed = HEADER_FULL_LEN * 8
+        header_bytes = np.packbits(pixels_flat[indices[:header_bits_needed]] & 1).tobytes()
+        if header_bytes[:HEADER_MAGIC_LEN] != MAGIC_BYTES:
+            raise ValueError("Магические байты не найдены.")
+        data_len = int.from_bytes(header_bytes[HEADER_MAGIC_LEN + HEADER_CHECKSUM_LEN:HEADER_FULL_LEN], 'big')
+        if not (0 <= data_len <= (pixels.size // 8)):
+            raise ValueError("Некорректная длина данных.")
+        total_bits_needed = (HEADER_FULL_LEN + data_len) * 8
+        if total_bits_needed > pixels.size:
+            raise ValueError("Недостаточно данных для извлечения полного сообщения.")
+        full_bytes = np.packbits(pixels_flat[indices[:total_bits_needed]] & 1).tobytes()
+        if progress_callback:
+            progress_callback(100.0)
+        return AdvancedStego._unpack_secure(full_bytes, password, "noise")
 
     # ---------- AELSB++ (Content-Adaptive + Hamming(7,3) + LSB matching) ----------
     @staticmethod
@@ -9316,7 +10322,7 @@ class AdvancedStego:
                 if img.mode != 'RGB':
                     img = img.convert('RGB')
                 pixels = np.array(img, dtype=np.uint8)
-                full_data = AdvancedStego._pack_data_with_header(data)
+                full_data = AdvancedStego._pack_secure(data, password, "aelsbpp")
                 data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8)).astype(np.uint8)
                 r, n = 3, 7
                 groups = (len(data_bits) + r - 1) // r
@@ -9375,7 +10381,7 @@ class AdvancedStego:
                 full_bytes = np.packbits(bits).tobytes()
                 if progress_callback:
                     progress_callback(100.0)
-                return AdvancedStego._unpack_data_with_header(full_bytes)
+                return AdvancedStego._unpack_secure(full_bytes, password, "aelsbpp")
         except Exception as e:
             raise e
 
@@ -9419,7 +10425,7 @@ class AdvancedStego:
             with Image.open(container_path) as img:
                 img_rgb = img.convert('RGB')
                 pixels = np.array(img_rgb, dtype=np.uint8)
-                full_data = AdvancedStego._pack_data_with_header(data)
+                full_data = AdvancedStego._pack_secure(data, password, "hill")
                 data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8)).astype(np.uint8)
                 r, n = 3, 7
                 groups = (len(data_bits) + r - 1) // r
@@ -9481,7 +10487,7 @@ class AdvancedStego:
                 full_bytes = np.packbits(bits).tobytes()
                 if progress_callback:
                     progress_callback(100.0)
-                return AdvancedStego._unpack_data_with_header(full_bytes)
+                return AdvancedStego._unpack_secure(full_bytes, password, "hill")
         except Exception as e:
             raise e
 
@@ -9496,7 +10502,8 @@ class JPEGStego:
     - Использует канал Y (яркость) цветового пространства YCbCr
     - Работает с блоками 8x8 пикселей (стандарт JPEG)
     - Встраивает данные в среднечастотные коэффициенты DCT
-    - Обеспечивает устойчивость к JPEG-сжатию
+    - QIM-встраивание, устойчивое к повторному сохранению в JPEG качества 100;
+      повторное сжатие с потерями может разрушить сообщение.
     """
 
     @staticmethod
@@ -9531,195 +10538,132 @@ class JPEGStego:
 
         return data
 
+    DCT_STEP = 12.0
+    EMBED_POSITIONS = ((4, 4), (5, 5), (4, 5), (5, 4))
+
     @staticmethod
-    def hide_dct(container_path: str, data: bytes, output_path: str,
+    def _load_y(path: str) -> np.ndarray:
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Не удалось загрузить изображение")
+        # Детерминированное преобразование BGR→YCrCb, без изменения каналов цвета.
+        return cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)[:, :, 0].astype(np.float32)
+
+    @staticmethod
+    def hide_dct(container_path: str, data: bytes, password: str, output_path: str,
                  progress_callback=None, cancel_event=None) -> None:
+        img = cv2.imread(container_path, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Не удалось загрузить изображение")
+        img_ycbcr = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+        y_channel = img_ycbcr[:, :, 0].astype(np.float32)
+        h_blocks, w_blocks = y_channel.shape[0] // 8, y_channel.shape[1] // 8
+        if h_blocks == 0 or w_blocks == 0:
+            raise ValueError("Изображение слишком маленькое для JPEG DCT стеганографии")
+
+        secured = AdvancedStego._secure_pack(data, password, "jpeg_dct")
+        full_data = JPEGStego._pack_data_with_header(secured)
+        data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
+        total_blocks = h_blocks * w_blocks
+        bit_index = 0
+        step = JPEGStego.DCT_STEP
+        positions = JPEGStego.EMBED_POSITIONS
+        for block_row in range(h_blocks):
+            for block_col in range(w_blocks):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Операция отменена пользователем")
+                if bit_index >= len(data_bits):
+                    break
+                linear = block_row * w_blocks + block_col
+                if progress_callback and linear % 50 == 0:
+                    progress_callback(linear / total_blocks * 100)
+                block = y_channel[block_row * 8:(block_row + 1) * 8,
+                block_col * 8:(block_col + 1) * 8]
+                # Полностью чёрные блоки после клиппинга необратимы при QIM: пропускаем их
+                # и при встраивании, и при извлечении (условие одинаковое).
+                if not np.any(block):
+                    continue
+                dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
+                u, v = positions[linear % len(positions)]
+                k = int(round(float(dct_block[u, v]) / step))
+                bit = int(data_bits[bit_index])
+                if (k & 1) != bit:
+                    k += 1 if (k & 1) == 0 else -1
+                dct_block[u, v] = k * step
+                block[...] = idct(idct(dct_block.T, norm='ortho').T, norm='ortho')
+                bit_index += 1
+            if bit_index >= len(data_bits):
+                break
+        if bit_index < len(data_bits):
+            raise ValueError("Данные слишком велики для изображения JPEG DCT")
+
+        y_channel = np.clip(y_channel, 0, 255)
+        img_ycbcr[:, :, 0] = y_channel.astype(np.uint8)
+        img_stego = cv2.cvtColor(img_ycbcr, cv2.COLOR_YCrCb2BGR)
+        ok = cv2.imwrite(output_path, img_stego, [
+            cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR,
+            cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444
+        ])
+        if not ok:
+            raise OSError("Не удалось сохранить JPEG-контейнер")
+        # Самопроверка после кодекa: не сообщаем об успехе, если сообщение извлечь нельзя.
         try:
-            # Загружаем изображение
-            img = cv2.imread(container_path)
-            if img is None:
-                raise ValueError("Не удалось загрузить изображение")
-
-            # Проверяем, что изображение в формате JPEG (цветовое пространство YCbCr)
-            # Важно: работаем только с каналом яркости Y
-            img_ycbcr = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
-            y_channel = img_ycbcr[:, :, 0].astype(np.float32)
-
-            # Получаем размеры и выравниваем до кратных 8
-            h, w = y_channel.shape
-            h_blocks = h // 8
-            w_blocks = w // 8
-
-            if h_blocks == 0 or w_blocks == 0:
-                raise ValueError("Изображение слишком маленькое для JPEG DCT стеганографии")
-
-            # Упаковываем данные с заголовком
-            full_data = JPEGStego._pack_data_with_header(data)
-            data_bits = np.unpackbits(np.frombuffer(full_data, dtype=np.uint8))
-
-            # Проверяем вместимость (1 бит на блок)
-            max_capacity = h_blocks * w_blocks
-            if len(data_bits) > max_capacity:
-                raise ValueError(
-                    f"Данные слишком велики для изображения. "
-                    f"Максимум: {max_capacity // 8} байт, требуется: {len(full_data)} байт"
-                )
-
-            # Коэффициенты DCT для встраивания (средние частоты)
-            embed_positions = [(4, 4), (5, 5), (4, 5), (5, 4)]
-            bit_index = 0
-            total_blocks = h_blocks * w_blocks
-
-            # Проходим по всем блокам
-            for i in range(h_blocks):
-                for j in range(w_blocks):
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("Операция отменена пользователем")
-
-                    # Берём блок 8x8 (гарантированно полный благодаря выравниванию)
-                    block = y_channel[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8].copy()
-
-                    # Применяем DCT
-                    dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
-
-                    # Встраиваем данные если ещё есть биты
-                    if bit_index < len(data_bits):
-                        # Выбираем позицию для встраивания (циклически)
-                        pos_idx = (i * w_blocks + j) % len(embed_positions)
-                        u, v = embed_positions[pos_idx]
-
-                        # Получаем текущее значение коэффициента
-                        coeff = dct_block[u, v]
-
-                        # Встраиваем бит методом LSB (только для коэффициентов > 1 для устойчивости)
-                        if abs(coeff) > 1.0:
-                            bit = data_bits[bit_index]
-                            if (int(coeff) % 2) != bit:
-                                dct_block[u, v] = coeff + (1 if bit else -1)
-                            bit_index += 1
-
-                    # Обратное DCT
-                    idct_block = idct(idct(dct_block.T, norm='ortho').T, norm='ortho')
-
-                    # Возвращаем блок на место
-                    y_channel[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8] = idct_block
-
-                    # Обновляем прогресс
-                    if progress_callback and (i * w_blocks + j) % 50 == 0:
-                        progress = (i * w_blocks + j) / total_blocks * 100
-                        progress_callback(progress)
-
-            # Обрезаем значения до допустимого диапазона
-            y_channel = np.clip(y_channel, 0, 255)
-
-            # Обновляем канал Y
-            img_ycbcr[:, :, 0] = y_channel.astype(np.uint8)
-
-            # Конвертируем обратно в BGR
-            img_stego = cv2.cvtColor(img_ycbcr, cv2.COLOR_YCrCb2BGR)
-
-            # СОХРАНЯЕМ С МАКСИМАЛЬНЫМ КАЧЕСТВОМ (100%) для предотвращения потери данных!
-            cv2.imwrite(output_path, img_stego, [cv2.IMWRITE_JPEG_QUALITY, 100])
-
-            if progress_callback:
-                progress_callback(100.0)
-
-        except Exception as e:
-            raise Exception(f"Ошибка при скрытии данных JPEG DCT: {str(e)}")
+            recovered = JPEGStego.extract_dct(output_path, password)
+            if recovered != bytes(data):
+                raise ValueError("Контрольная проверка контейнера не пройдена")
+        except Exception as exc:
+            try:
+                os.unlink(output_path)
+            except OSError:
+                pass
+            raise ValueError(f"JPEG-кодек повредил контейнер: {exc}") from exc
+        if progress_callback:
+            progress_callback(100.0)
 
     @staticmethod
-    def extract_dct(stego_path: str, progress_callback=None, cancel_event=None) -> bytes:
-        try:
-            # Загружаем изображение
-            img = cv2.imread(stego_path)
-            if img is None:
-                raise ValueError("Не удалось загрузить изображение")
-
-            # Преобразуем в YCbCr
-            img_ycbcr = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
-            y_channel = img_ycbcr[:, :, 0].astype(np.float32)
-
-            # Размеры и выравнивание
-            h, w = y_channel.shape
-            h_blocks = h // 8
-            w_blocks = w // 8
-            total_blocks = h_blocks * w_blocks
-
-            if h_blocks == 0 or w_blocks == 0:
-                raise ValueError("Изображение слишком маленькое для извлечения данных")
-
-            # Коэффициенты для извлечения (должны совпадать с встраиванием)
-            embed_positions = [(4, 4), (5, 5), (4, 5), (5, 4)]
-
-            # Собираем биты
-            extracted_bits = []
-            for i in range(h_blocks):
-                for j in range(w_blocks):
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("Операция отменена пользователем")
-
-                    # Блок 8x8
-                    block = y_channel[i * 8:(i + 1) * 8, j * 8:(j + 1) * 8]
-
-                    # DCT
-                    dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
-
-                    # Выбираем ту же позицию
-                    pos_idx = (i * w_blocks + j) % len(embed_positions)
-                    u, v = embed_positions[pos_idx]
-
-                    # Извлекаем бит (младший бит коэффициента)
-                    coeff = dct_block[u, v]
-                    bit = 1 if int(coeff) % 2 == 1 else 0
-                    extracted_bits.append(bit)
-
-                    # Обновляем прогресс
-                    if progress_callback and (i * w_blocks + j) % 50 == 0:
-                        progress = (i * w_blocks + j) / total_blocks * 100
-                        progress_callback(progress)
-
-            # Преобразуем биты в байты
-            extracted_bytes = np.packbits(extracted_bits).tobytes()
-
-            # ЭФФЕКТИВНЫЙ ПОИСК ЗАГОЛОВКА (оптимизированный)
-            magic = b'JPEG'
-            magic_len = len(magic)
-            header_len = 12  # 4 (magic) + 4 (checksum) + 4 (length)
-
-            # Поиск заголовка с умным сканированием (проверяем каждые 8 бит = 1 байт)
-            max_search = min(2000, len(extracted_bytes) - header_len)  # Увеличен до 2000 байт
-
-            for offset in range(0, max_search, 8):  # Проверяем только границы байтов
-                if extracted_bytes[offset:offset + magic_len] == magic:
-                    try:
-                        # Пытаемся распаковать данные
-                        data = JPEGStego._unpack_data_with_header(extracted_bytes[offset:])
-                        if progress_callback:
-                            progress_callback(100.0)
-                        return data
-                    except Exception:
-                        # Не валидные данные в этой позиции - продолжаем поиск
-                        continue
-
-            # Дополнительная проверка: если данные начинаются с заголовка
-            if extracted_bytes.startswith(magic):
-                try:
-                    data = JPEGStego._unpack_data_with_header(extracted_bytes)
-                    if progress_callback:
-                        progress_callback(100.0)
-                    return data
-                except Exception:
-                    pass
-
+    def extract_dct(stego_path: str, password: str = "", progress_callback=None,
+                    cancel_event=None) -> bytes:
+        y_channel = JPEGStego._load_y(stego_path)
+        h_blocks, w_blocks = y_channel.shape[0] // 8, y_channel.shape[1] // 8
+        if h_blocks == 0 or w_blocks == 0:
+            raise ValueError("Изображение слишком маленькое для извлечения данных")
+        total_blocks = h_blocks * w_blocks
+        step = JPEGStego.DCT_STEP
+        positions = JPEGStego.EMBED_POSITIONS
+        extracted_bits = bytearray()
+        for block_row in range(h_blocks):
+            for block_col in range(w_blocks):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Операция отменена пользователем")
+                linear = block_row * w_blocks + block_col
+                if progress_callback and linear % 50 == 0:
+                    progress_callback(linear / total_blocks * 50)
+                block = y_channel[block_row * 8:(block_row + 1) * 8,
+                block_col * 8:(block_col + 1) * 8]
+                if not np.any(block):
+                    continue
+                dct_block = dct(dct(block.T, norm='ortho').T, norm='ortho')
+                u, v = positions[linear % len(positions)]
+                k = int(round(float(dct_block[u, v]) / step))
+                extracted_bits.append(k & 1)
+        if len(extracted_bits) < 8 * 12:
+            raise ValueError("Не удалось найти данные JPEG DCT: слишком мало пригодных блоков")
+        extracted_bytes = np.packbits(np.frombuffer(extracted_bits, dtype=np.uint8)).tobytes()
+        if extracted_bytes[:4] != b'JPEG':
             raise ValueError(
-                "Не удалось найти валидные данные. Возможные причины:\n"
-                "1. Файл не содержит скрытой информации методом JPEG DCT\n"
-                "2. Изображение было пересохранено с потерей качества (качество < 100%)\n"
-                "3. Использован другой метод стеганографии"
+                "Не удалось найти валидные данные JPEG DCT. Проверьте пароль, метод "
+                "стеганографии и отсутствие повторного сжатия с потерями."
             )
-
-        except Exception as e:
-            raise Exception(f"Ошибка при извлечении данных JPEG DCT: {str(e)}")
+        payload = JPEGStego._unpack_data_with_header(extracted_bytes)
+        if payload[:4] != AdvancedStego.SECURE_MAGIC:
+            raise ValueError(
+                "Устаревший неаутентифицированный JPEG-контейнер не принимается; "
+                "повторно скройте сообщение в новой версии"
+            )
+        result = AdvancedStego._secure_unpack(payload, password, "jpeg_dct")
+        if progress_callback:
+            progress_callback(100.0)
+        return result
 
     @staticmethod
     def calculate_capacity(image_path: str) -> int:
@@ -9735,19 +10679,15 @@ class JPEGStego:
             if img is None:
                 return 0
 
-            h, w = img.shape[:2]
-            blocks = (h // 8) * (w // 8)
-
-            # По 1 биту на блок, минус заголовок (12 байт)
-            capacity_bits = blocks
-            capacity_bytes = capacity_bits // 8
-
-            # Минус заголовок
-            if capacity_bytes > 12:
-                return capacity_bytes - 12
+            y = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)[:, :, 0].astype(np.float32)
+            hb, wb = y.shape[0] // 8, y.shape[1] // 8
+            if hb and wb:
+                blocks = y[:hb * 8, :wb * 8].reshape(hb, 8, wb, 8).transpose(0, 2, 1, 3)
+                eligible = int(np.count_nonzero(np.any(blocks != 0, axis=(2, 3))))
+                # Один бит на пригодный блок; вычитаем заголовок JPEG и ONG2.
+                return max(0, eligible // 8 - 12 - AdvancedStego.SECURE_OVERHEAD)
             return 0
-
-        except:
+        except (cv2.error, ValueError, OSError):
             return 0
 
 
@@ -9784,29 +10724,77 @@ class AudioStego:
         return data
 
     @staticmethod
-    def hide_lsb_wav(container_path: str, data: bytes, output_path: str):
-        with wave.open(container_path, 'rb') as wav:
-            params = wav.getparams()
-            frames = bytearray(wav.readframes(wav.getnframes()))
-        full_data = AudioStego._pack_data_with_header(data)
+    def hide_lsb_wav(container_path: str, data: bytes, password: str, output_path: str,
+                     progress_callback=None, cancel_event=None):
+        def check_cancel():
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем")
+
+        check_cancel()
+        secured = AdvancedStego._secure_pack(data, password, "audio_lsb")
+        full_data = AudioStego._pack_data_with_header(secured)
+        if progress_callback:
+            progress_callback(10, "Чтение WAV-контейнера...")
+        try:
+            with wave.open(container_path, 'rb') as wav:
+                params = wav.getparams()
+                frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.uint8).copy()
+        except (wave.Error, EOFError, OSError) as exc:
+            raise ValueError(f"Не удалось прочитать WAV-контейнер: {exc}") from exc
+        check_cancel()
         bits = np.unpackbits(np.frombuffer(full_data, np.uint8))
         if len(bits) > len(frames):
             raise ValueError("Слишком большой объём данных для выбранного WAV.")
-        for i, bit in enumerate(bits):
-            frames[i] = (frames[i] & 0xFE) | bit
-        with wave.open(output_path, 'wb') as out_wav:
-            out_wav.setparams(params)
-            out_wav.writeframes(bytes(frames))
+        if progress_callback:
+            progress_callback(40, "Встраивание данных в WAV...")
+        frames[:len(bits)] = (frames[:len(bits)] & 0xFE) | bits
+        check_cancel()
+        temp_path = None
+        try:
+            output_dir = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(output_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(suffix=".wav", dir=output_dir, delete=False) as tmp:
+                temp_path = tmp.name
+            with wave.open(temp_path, 'wb') as out_wav:
+                out_wav.setparams(params)
+                out_wav.writeframes(frames.tobytes())
+            if progress_callback:
+                progress_callback(90, "Проверка результата...")
+            check_cancel()
+            os.replace(temp_path, output_path)
+            temp_path = None
+            if progress_callback:
+                progress_callback(100, "Данные успешно скрыты в WAV")
+        except InterruptedError:
+            raise
+        except (wave.Error, EOFError, OSError) as exc:
+            raise ValueError(f"Не удалось записать WAV-контейнер: {exc}") from exc
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
     @staticmethod
-    def extract_lsb_wav(stego_path: str):
-        with wave.open(stego_path, 'rb') as wav:
-            frames = bytearray(wav.readframes(wav.getnframes()))
+    def extract_lsb_wav(stego_path: str, password: str = "",
+                        progress_callback=None, cancel_event=None):
+        def check_cancel():
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем")
+
+        check_cancel()
+        if progress_callback:
+            progress_callback(10, "Чтение WAV-контейнера...")
+        try:
+            with wave.open(stego_path, 'rb') as wav:
+                frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.uint8)
+        except (wave.Error, EOFError, OSError) as exc:
+            raise ValueError(f"Не удалось прочитать WAV-контейнер: {exc}") from exc
         header_bits_len = AUDIO_HEADER_FULL_LEN * 8
         if len(frames) < header_bits_len:
             raise ValueError("Недостаточно данных для заголовка.")
-        header_bits = [frames[i] & 1 for i in range(header_bits_len)]
-        header_bytes = np.packbits(header_bits).tobytes()
+        header_bytes = np.packbits(frames[:header_bits_len] & 1).tobytes()
         if header_bytes[:len(AUDIO_MAGIC_BYTES)] != AUDIO_MAGIC_BYTES:
             raise ValueError("Магические байты не найдены. WAV не содержит данных.")
         data_len = int.from_bytes(
@@ -9814,9 +10802,46 @@ class AudioStego:
         total_bits_to_extract = (AUDIO_HEADER_FULL_LEN + data_len) * 8
         if len(frames) < total_bits_to_extract:
             raise ValueError("Недостаточно данных для извлечения.")
-        all_bits = [frames[i] & 1 for i in range(total_bits_to_extract)]
-        full_bytes = np.packbits(all_bits).tobytes()
-        return AudioStego._unpack_data_with_header(full_bytes)
+        full_bytes = np.packbits(frames[:total_bits_to_extract] & 1).tobytes()
+        payload = AudioStego._unpack_data_with_header(full_bytes)
+        if payload[:4] != AdvancedStego.SECURE_MAGIC:
+            raise ValueError(
+                "Устаревший неаутентифицированный WAV-контейнер не принимается; "
+                "повторно скройте сообщение в новой версии"
+            )
+        check_cancel()
+        if progress_callback:
+            progress_callback(70, "Проверка подлинности WAV...")
+        result = AdvancedStego._secure_unpack(payload, password, "audio_lsb")
+        if progress_callback:
+            progress_callback(100, "✅ Данные успешно извлечены из WAV")
+        return result
+
+    @staticmethod
+    def inspect_lsb_wav(stego_path: str):
+        """Проверяет заголовок WAV-контейнера без пароля; возвращает размер или None."""
+        try:
+            with wave.open(stego_path, 'rb') as wav:
+                frames = np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.uint8)
+            header_bits = AUDIO_HEADER_FULL_LEN * 8
+            if frames.size < header_bits:
+                return None
+            header = np.packbits(frames[:header_bits] & 1).tobytes()
+            if header[:len(AUDIO_MAGIC_BYTES)] != AUDIO_MAGIC_BYTES:
+                return None
+            data_len = int.from_bytes(
+                header[len(AUDIO_MAGIC_BYTES) + AUDIO_HEADER_CHECKSUM_LEN:AUDIO_HEADER_FULL_LEN], 'big'
+            )
+            total_bits = (AUDIO_HEADER_FULL_LEN + data_len) * 8
+            if not (0 < data_len) or total_bits > frames.size:
+                return None
+            full_bytes = np.packbits(frames[:total_bits] & 1).tobytes()
+            payload = AudioStego._unpack_data_with_header(full_bytes)
+            if payload[:4] != AdvancedStego.SECURE_MAGIC or len(payload) <= AdvancedStego.SECURE_OVERHEAD:
+                return None
+            return len(payload) - AdvancedStego.SECURE_OVERHEAD
+        except (wave.Error, EOFError, OSError, ValueError, IndexError):
+            return None
 
 
 # ───────────────────────────────────────────────
@@ -9833,8 +10858,9 @@ class ImageProcessor:
 
         if ext == '.wav':
             with wave.open(path, 'rb') as wav:
-                frames = wav.getnframes()
-            return 0, 0, frames
+                # Каждый байт PCM-потока хранит один бит секрета.
+                host_bits = wav.getnframes() * wav.getnchannels() * wav.getsampwidth() * 8
+            return 0, 0, host_bits
 
         else:
             try:
@@ -9843,10 +10869,13 @@ class ImageProcessor:
                     img = cv2.imread(path)
                     if img is not None:
                         h, w = img.shape[:2]
-                        # Для JPEG DCT вместимость рассчитывается по блокам
-                        blocks = (h // 8) * (w // 8)
-                        capacity_bits = blocks  # 1 бит на блок
-                        return w, h, capacity_bits
+                        y = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)[:, :, 0].astype(np.float32)
+                        hb, wb = h // 8, w // 8
+                        if hb and wb:
+                            blocks = y[:hb * 8, :wb * 8].reshape(hb, 8, wb, 8).transpose(0, 2, 1, 3)
+                            eligible = int(np.count_nonzero(np.any(blocks != 0, axis=(2, 3))))
+                            return w, h, eligible
+                        return w, h, 0
 
                 # Для других форматов используем PIL
                 with Image.open(path) as img:
@@ -9875,34 +10904,32 @@ class ImageProcessor:
     @staticmethod
     def get_capacity_by_method(total_pixels: int, method: str, width=0, height=0) -> int:
         """
-        Рассчитывает теоретическую вместимость ПОЛЕЗНЫХ ДАННЫХ в битах для заданного метода.
-        Обновлено для JPEG DCT.
+        Вместимость ПОЛЕЗНЫХ ДАННЫХ в битах.
+
+        total_pixels — число доступных бит контейнера из get_image_info():
+        для JPEG это количество пригодных DCT-блоков, для WAV — биты PCM,
+        для изображений — биты RGB. Параметры width/height сохранены для API.
+        Учитываются ВСЕ заголовки и конверт AES-GCM (48 байт).
         """
+        if total_pixels <= 0:
+            return 0
         if method == "jpeg_dct":
-            # Для JPEG DCT: каждый блок 8x8 даёт 1 бит
-            if width > 0 and height > 0:
-                blocks = (width // 8) * (height // 8)
-                capacity_bits = blocks
-            else:
-                # Оценка на основе total_pixels (приблизительно)
-                capacity_bits = total_pixels // 64
+            raw_bits = total_pixels
+            header_bytes = 12
         elif method in ("lsb", "noise"):
-            capacity_bits = total_pixels * 3
+            raw_bits = total_pixels
+            header_bytes = HEADER_FULL_LEN
         elif method in ("aelsb", "hill"):
-            capacity_bits = int(total_pixels * (3 / 7))
+            # Hamming(7,3): 7 элементов несут 3 информационных бита.
+            raw_bits = (total_pixels // 7) * 3
+            header_bytes = HEADER_FULL_LEN
         elif method == "audio_lsb":
-            capacity_bits = total_pixels
+            raw_bits = total_pixels
+            header_bytes = AUDIO_HEADER_FULL_LEN
         else:
             return 0
-
-        # Вычитаем заголовок (размер зависит от метода)
-        if method == "jpeg_dct":
-            header_bits = 12 * 8  # 12 байт заголовок для JPEG DCT
-        else:
-            header_bits = HEADER_FULL_LEN * 8
-
-        data_capacity_bits = max(0, capacity_bits - header_bits)
-        return data_capacity_bits
+        available_bytes = raw_bits // 8 - header_bytes - AdvancedStego.SECURE_OVERHEAD
+        return max(0, available_bytes) * 8
 
     @staticmethod
     def hide_data(container_path: str, data: bytes, password: str, output_path: str,
@@ -9911,13 +10938,21 @@ class ImageProcessor:
         """Универсальный метод скрытия данных"""
         try:
             if method == "audio_lsb":
-                AudioStego.hide_lsb_wav(container_path, data, output_path)
+                AudioStego.hide_lsb_wav(
+                    container_path, data, password, output_path,
+                    progress_callback, cancel_event
+                )
                 return
 
             if method == "jpeg_dct":
+                if os.path.splitext(container_path)[1].lower() not in (".jpg", ".jpeg"):
+                    raise ValueError("Метод JPEG DCT поддерживает только входные файлы .jpg/.jpeg.")
+                if os.path.splitext(output_path)[1].lower() not in (".jpg", ".jpeg"):
+                    raise ValueError("Для метода JPEG DCT выходной файл должен иметь расширение .jpg или .jpeg.")
                 JPEGStego.hide_dct(
                     container_path=container_path,
                     data=data,
+                    password=password,
                     output_path=output_path,
                     progress_callback=progress_callback,
                     cancel_event=cancel_event
@@ -9955,20 +10990,23 @@ class ImageProcessor:
                      progress_callback=None, cancel_event=None) -> bytes:
         """Универсальный метод извлечения данных"""
 
-        # Сначала проверяем JPEG DCT, если файл JPEG
         ext = os.path.splitext(image_path)[1].lower()
-        if ext in ['.jpg', '.jpeg'] and (method is None or method == "jpeg_dct"):
+        # Автовыбор по типу контейнера: WAV и JPEG не должны перебирать PNG-методы.
+        if ext == '.wav' and method is None:
+            method = "audio_lsb"
+        if method == "audio_lsb":
+            return AudioStego.extract_lsb_wav(
+                image_path, password, progress_callback, cancel_event
+            )
+        if ext in ['.jpg', '.jpeg'] and method is None:
+            method = "jpeg_dct"
+        if method == "jpeg_dct":
             try:
                 return JPEGStego.extract_dct(
                     image_path, password, progress_callback, cancel_event
                 )
             except Exception as e:
-                if method == "jpeg_dct":  # Если метод указан явно
-                    raise e
-                # Иначе пробуем другие методы
-
-        if method == "audio_lsb":
-            return AudioStego.extract_lsb_wav(image_path)
+                raise e
 
         if method:
             methods_to_try = [method]
@@ -9992,14 +11030,25 @@ class ImageProcessor:
                     extractor = AdvancedStego.extract_aelsb
                 elif method_name == "hill":
                     extractor = AdvancedStego.extract_hill
+                elif method_name == "jpeg_dct":
+                    def jpeg_progress(p, message="", _name=method_name):
+                        if progress_callback:
+                            base_progress = methods_to_try.index(_name) * (100 / len(methods_to_try))
+                            progress_callback(base_progress + p / len(methods_to_try), message)
+                    data = JPEGStego.extract_dct(
+                        image_path, password, jpeg_progress, cancel_event
+                    )
+                    if progress_callback:
+                        progress_callback(100.0, "✅ Данные успешно найдены методом JPEG DCT!")
+                    return data
                 else:
                     continue
 
-                def internal_progress(p):
+                def internal_progress(p, message=""):
                     if progress_callback:
                         base_progress = methods_to_try.index(method_name) * (100 / len(methods_to_try))
                         scaled_progress = p / len(methods_to_try)
-                        progress_callback(base_progress + scaled_progress)
+                        progress_callback(base_progress + scaled_progress, message)
 
                 data = extractor(image_path, password, internal_progress, cancel_event)
                 if progress_callback:
@@ -10025,6 +11074,18 @@ class ImageProcessor:
 # ============================================================================
 # РАСШИРЕННАЯ БАЗА СИГНАТУР ФАЙЛОВ (100+ ФОРМАТОВ)
 # ============================================================================
+
+# Ограничения для анализа недоверенных файлов. Они защищают интерфейс и
+# память от «бомб распаковки», огромных списков и лавинообразного числа
+# совпадений при carving.
+CARVE_MIN_SIGNATURE_LENGTH = 4
+CARVE_MAX_INPUT_BYTES = 16 * 1024 * 1024
+CARVE_MAX_MATCHES = 200
+OFFICE_METADATA_MAX_XML_BYTES = 2 * 1024 * 1024
+ARCHIVE_MAX_INPUT_BYTES = 256 * 1024 * 1024
+ARCHIVE_MAX_ENTRIES = 2000
+ARCHIVE_MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+ARCHIVE_MAX_CENTRAL_DIRECTORY_BYTES = 4 * 1024 * 1024
 
 EXTENDED_MAGIC_SIGNATURES = {
     # Изображения
@@ -10064,19 +11125,10 @@ EXTENDED_MAGIC_SIGNATURES = {
     # Документы
     b'%PDF': ('.pdf', 'PDF Document', 'application/pdf'),
     b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1': ('.doc', 'MS Office 97-2003', 'application/msword'),
-    b'PK\x03\x04': (
-        '.docx', 'MS Office 2007+', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
-    b'PK\x03\x04': ('.xlsx', 'MS Excel 2007+', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
-    b'PK\x03\x04': (
-        '.pptx', 'MS PowerPoint 2007+', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'),
+    # OOXML/ODF/JAR — это ZIP-контейнеры; их тип уточняется по содержимому в _refine_zip_type.
     b'{\\rtf': ('.rtf', 'Rich Text Format', 'application/rtf'),
     b'\x09\x00\x00\x00\x02\x00': ('.xls', 'MS Excel 97-2003', 'application/vnd.ms-excel'),
     b'\xa0\x46\x1d\xf0': ('.ppt', 'MS PowerPoint 97-2003', 'application/vnd.ms-powerpoint'),
-    b'\x50\x4b\x03\x04\x14\x00\x06\x00': ('.odt', 'OpenDocument Text', 'application/vnd.oasis.opendocument.text'),
-    b'\x50\x4b\x03\x04\x14\x00\x06\x00': (
-        '.ods', 'OpenDocument Spreadsheet', 'application/vnd.oasis.opendocument.spreadsheet'),
-    b'\x50\x4b\x03\x04\x14\x00\x06\x00': (
-        '.odp', 'OpenDocument Presentation', 'application/vnd.oasis.opendocument.presentation'),
     b'\xef\xbb\xbf': ('.txt', 'UTF-8 Text', 'text/plain'),
     b'\xff\xfe': ('.txt', 'UTF-16 LE Text', 'text/plain'),
     b'\xfe\xff': ('.txt', 'UTF-16 BE Text', 'text/plain'),
@@ -10104,12 +11156,9 @@ EXTENDED_MAGIC_SIGNATURES = {
     b'\xce\xfa\xed\xfe': ('.rpm', 'RPM Package', 'application/x-rpm'),
 
     # Исполняемые файлы
-    b'MZ': ('.exe', 'Windows Executable', 'application/x-dosexec'),
-    b'MZ\x90\x00\x03\x00': ('.dll', 'Windows DLL', 'application/x-dosexec'),
-    b'MZ\x90\x00\x03\x00\x00\x00\x04\x00': ('.sys', 'Windows Driver', 'application/x-dosexec'),
+    b'MZ': ('.exe', 'Windows PE', 'application/x-dosexec'),
     b'\x7fELF': ('.elf', 'ELF Executable', 'application/x-executable'),
     b'\xca\xfe\xba\xbe': ('.class', 'Java Class', 'application/java-vm'),
-    b'\xca\xfe\xba\xbe': ('.jar', 'Java Archive', 'application/java-archive'),
     b'\xfe\xed\xfa\xce': ('.macho', 'Mach-O 32-bit', 'application/x-mach-binary'),
     b'\xfe\xed\xfa\xcf': ('.macho', 'Mach-O 64-bit', 'application/x-mach-binary'),
     b'\xcf\xfa\xed\xfe': ('.macho', 'Mach-O Fat', 'application/x-mach-binary'),
@@ -10120,7 +11169,6 @@ EXTENDED_MAGIC_SIGNATURES = {
 
     # Аудио/Видео
     b'RIFF': ('.wav', 'WAV Audio', 'audio/wav'),
-    b'RIFF....WAVE': ('.wav', 'WAV Audio', 'audio/wav'),
     b'\xff\xfb': ('.mp3', 'MP3 Audio', 'audio/mpeg'),
     b'\xff\xfa': ('.mp3', 'MP3 Audio', 'audio/mpeg'),
     b'\xff\xf3': ('.mp3', 'MP3 Audio', 'audio/mpeg'),
@@ -10129,7 +11177,6 @@ EXTENDED_MAGIC_SIGNATURES = {
     b'OggS': ('.ogg', 'OGG Audio', 'audio/ogg'),
     b'fLaC': ('.flac', 'FLAC Audio', 'audio/flac'),
     b'\x30\x26\xb2\x75\x8e\x66\xcf\x11': ('.wma', 'Windows Media Audio', 'audio/x-ms-wma'),
-    b'\x30\x26\xb2\x75\x8e\x66\xcf\x11': ('.wmv', 'Windows Media Video', 'video/x-ms-wmv'),
     b'\x00\x00\x00\x18ftypmp4': ('.mp4', 'MP4 Video', 'video/mp4'),
     b'\x00\x00\x00\x1cftypmp4': ('.mp4', 'MP4 Video', 'video/mp4'),
     b'\x00\x00\x00\x20ftypisom': ('.mp4', 'MP4 ISO', 'video/mp4'),
@@ -10137,11 +11184,9 @@ EXTENDED_MAGIC_SIGNATURES = {
     b'\x00\x00\x00\x18ftypM4V': ('.m4v', 'M4V Video', 'video/x-m4v'),
     b'\x00\x00\x00\x18ftypM4A': ('.m4a', 'M4A Audio', 'audio/mp4'),
     b'\x1a\x45\xdf\xa3': ('.mkv', 'Matroska', 'video/x-matroska'),
-    b'\x00\x00\x01\x00': ('.avi', 'AVI Video', 'video/x-msvideo'),
     b'AVI ': ('.avi', 'AVI Video', 'video/x-msvideo'),
     b'\x46\x4c\x56\x01': ('.flv', 'Flash Video', 'video/x-flv'),
     b'\x00\x00\x00\x14ftyp3g': ('.3gp', '3GP Video', 'video/3gpp'),
-    b'\x00\x00\x00\x14ftyp3g': ('.3g2', '3G2 Video', 'video/3gpp2'),
     b'\x52\x54\x53\x50': ('.rts', 'RealText', 'application/x-realtext'),
     b'\x2e\x52\x45\x43': ('.rm', 'RealMedia', 'application/vnd.rn-realmedia'),
     b'\x49\x49\x52\x4f\x08\x00\x00\x00': ('.orf', 'Olympus ORF', 'image/x-olympus-orf'),
@@ -10289,17 +11334,11 @@ class IBToolsTab:
             lambda e: main_canvas.configure(scrollregion=main_canvas.bbox("all"))
         )
 
-        main_canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        self.app._register_scroll_area(main_canvas, scrollable_frame)
         main_canvas.configure(yscrollcommand=main_scrollbar.set)
 
         main_canvas.pack(side="left", fill="both", expand=True, padx=5, pady=5)
         main_scrollbar.pack(side="right", fill="y")
-
-        # Привязка колёсика мыши
-        def _on_mousewheel(event):
-            main_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        main_canvas.bind_all("<MouseWheel>", _on_mousewheel)
 
         # Заголовок вкладки
         header_frame = ttk.Frame(scrollable_frame, style="Card.TFrame")
@@ -11239,6 +12278,37 @@ class IBToolsTab:
             self.sig_file_path.set(path)
             setattr(self.app, 'last_open_dir', os.path.dirname(path))
 
+    @staticmethod
+    def _refine_zip_type(path: str):
+        """Уточняет тип ZIP-контейнера без распаковки на диск."""
+        default = ('.zip', 'ZIP Archive', 'application/zip')
+        try:
+            with zipfile.ZipFile(path, 'r') as archive:
+                names = set(archive.namelist())
+                if 'word/document.xml' in names or any(n.startswith('word/') for n in names):
+                    return ('.docx', 'MS Office Word', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+                if 'xl/workbook.xml' in names or any(n.startswith('xl/') for n in names):
+                    return ('.xlsx', 'MS Office Excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                if 'ppt/presentation.xml' in names or any(n.startswith('ppt/') for n in names):
+                    return ('.pptx', 'MS Office PowerPoint', 'application/vnd.openxmlformats-officedocument.presentationml.presentation')
+                if 'mimetype' in names:
+                    # ODF mimetype is tiny; bound the read to avoid decompression bombs.
+                    with archive.open('mimetype') as mime_entry:
+                        mime = mime_entry.read(128).decode('ascii', 'ignore').strip()
+                    odf = {
+                        'application/vnd.oasis.opendocument.text': ('.odt', 'OpenDocument Text'),
+                        'application/vnd.oasis.opendocument.spreadsheet': ('.ods', 'OpenDocument Spreadsheet'),
+                        'application/vnd.oasis.opendocument.presentation': ('.odp', 'OpenDocument Presentation'),
+                    }
+                    if mime in odf:
+                        extension, file_type = odf[mime]
+                        return (extension, file_type, mime)
+                if 'META-INF/MANIFEST.MF' in names:
+                    return ('.jar', 'Java Archive', 'application/java-archive')
+        except (OSError, zipfile.BadZipFile, RuntimeError, ValueError):
+            pass
+        return default
+
     def check_signature(self):
         """Проверяет сигнатуру файла"""
         path = self.sig_file_path.get()
@@ -11262,16 +12332,52 @@ class IBToolsTab:
             detected_mime = "application/octet-stream"
             is_match = False
             matched_signature = None
+            signature_recognized = False
 
-            for signature, (extension, file_type, mime_type) in EXTENDED_MAGIC_SIGNATURES.items():
-                if header.startswith(signature):
-                    detected_ext = extension
-                    detected_type = file_type
-                    detected_mime = mime_type
-                    matched_signature = signature
-                    if ext == extension:
-                        is_match = True
-                    break
+            # Берём самую длинную совпавшую сигнатуру: MZ не должен скрывать MZ/DLL/SYS,
+            # а Rar! — формат RAR5. Порядок ключей в словаре не должен влиять на результат.
+            matching = [
+                (len(signature), signature, metadata)
+                for signature, metadata in EXTENDED_MAGIC_SIGNATURES.items()
+                if header.startswith(signature)
+            ]
+            if matching:
+                signature_recognized = True
+                _, matched_signature, (detected_ext, detected_type, detected_mime) = max(matching)
+                if header[:4] == b'RIFF' and len(header) >= 12:
+                    # RIFF — контейнер; WAV, AVI и WebP различаются по полю Form Type.
+                    riff_type = header[8:12]
+                    if riff_type == b'AVI ' or riff_type == b'AVIX':
+                        detected_ext, detected_type, detected_mime = '.avi', 'AVI Video', 'video/x-msvideo'
+                    elif riff_type == b'WEBP':
+                        detected_ext, detected_type, detected_mime = '.webp', 'WebP Image', 'image/webp'
+                    else:
+                        detected_ext, detected_type, detected_mime = '.wav', 'WAV Audio', 'audio/wav'
+                elif detected_ext == '.zip':
+                    detected_ext, detected_type, detected_mime = self._refine_zip_type(path)
+                elif detected_ext == '.exe' and header.startswith(b'MZ'):
+                    # PE-производные нельзя различать по длине DOS-заглушки.
+                    try:
+                        pe = FileAnalyzer.parse_pe_header(path)
+                        if pe.get('is_dll'):
+                            detected_ext, detected_type = '.dll', 'Windows DLL'
+                        elif pe.get('subsystem') == 1 or pe.get('characteristics', 0) & 0x1000:
+                            detected_ext, detected_type = '.sys', 'Windows Driver'
+                        else:
+                            detected_ext, detected_type = '.exe', 'Windows Executable'
+                        detected_mime = 'application/x-dosexec'
+                    except (OSError, ValueError, struct.error):
+                        pass  # повреждённый MZ: честно показываем как Windows PE/.exe
+                elif matched_signature == b'\x30\x26\xb2\x75\x8e\x66\xcf\x11':
+                    # ASF-контейнер: WMA и WMV имеют одинаковую сигнатуру.
+                    if ext == '.wmv':
+                        detected_ext, detected_type, detected_mime = '.wmv', 'Windows Media Video', 'video/x-ms-wmv'
+                    elif ext == '.wma':
+                        detected_ext, detected_type, detected_mime = '.wma', 'Windows Media Audio', 'audio/x-ms-wma'
+                    else:
+                        detected_ext, detected_type, detected_mime = '.asf', 'Advanced Systems Format', 'application/vnd.ms-asf'
+                aliases = {'.jpeg': '.jpg', '.tif': '.tiff', '.jpe': '.jpg'}
+                is_match = ext == detected_ext or aliases.get(ext) == detected_ext
 
             # Формирование отчёта
             res_text = "=" * 60 + "\n"
@@ -11287,7 +12393,11 @@ class IBToolsTab:
             res_text += f"🌐 MIME-тип: {detected_mime}\n"
             res_text += "\n" + "-" * 60 + "\n\n"
 
-            if is_match:
+            if not signature_recognized:
+                res_text += "❔ СТАТУС: СИГНАТУРА НЕ РАСПОЗНАНА\n"
+                res_text += "Проверка соответствия расширения невозможна: сигнатура не входит в таблицу.\n"
+                status_color = self.colors.get("text_secondary", "#888888")
+            elif is_match:
                 res_text += "✅ СТАТУС: СОВПАДЕНИЕ\n"
                 res_text += "Расширение файла соответствует сигнатуре.\n"
                 status_color = self.colors.get("success", "#44cc44")
@@ -11303,12 +12413,29 @@ class IBToolsTab:
                 res_text += "🔎 ГЛУБОКИЙ АНАЛИЗ (CARVING)\n"
                 res_text += "=" * 60 + "\n\n"
 
-                embedded_files = self._find_embedded_files(header + f.read())
+                embedded_files = []
+                carving_done = False
+                if file_size > CARVE_MAX_INPUT_BYTES:
+                    res_text += (
+                        "⚠️ Глубокий анализ пропущен: файл больше "
+                        f"{self._format_size(CARVE_MAX_INPUT_BYTES)}. "
+                        "Ограничение защищает программу от перегрузки.\n"
+                    )
+                else:
+                    carving_done = True
+                    self._carve_truncated = False
+                    with open(path, 'rb') as deep_file:
+                        embedded_files = self._find_embedded_files(deep_file.read())
+                    if self._carve_truncated:
+                        res_text += (
+                            f"⚠️ Показаны первые {CARVE_MAX_MATCHES} совпадений; "
+                            "остальные не отображаются.\n"
+                        )
                 if embedded_files:
                     res_text += f"📦 Найдено внедрённых файлов: {len(embedded_files)}\n\n"
                     for i, ef in enumerate(embedded_files, 1):
                         res_text += f"{i}. {ef['type']} на позиции {ef['offset']}\n"
-                else:
+                elif carving_done:
                     res_text += "✅ Внедрённые файлы не обнаружены\n"
 
             # Проверка структуры
@@ -11340,12 +12467,28 @@ class IBToolsTab:
             self.sig_result_text.config(state='disabled')
 
     def _find_embedded_files(self, data: bytes) -> List[dict]:
-        """Ищет внедрённые файлы в данных"""
+        """Ищет внедрённые файлы в ограниченном объёме данных.
+
+        Короткие сигнатуры (2–3 байта) слишком часто встречаются в обычных
+        данных и дают лавинообразные ложные совпадения, поэтому для carving
+        используются только сигнатуры длиной от 4 байт. Количество
+        результатов также ограничено.
+        """
         embedded = []
 
         for signature, (extension, file_type, mime_type) in EXTENDED_MAGIC_SIGNATURES.items():
+            if len(signature) < CARVE_MIN_SIGNATURE_LENGTH:
+                continue
+            # Нули/0xFF — обычный padding, а PK-заголовок встречается в каждом
+            # OOXML/ODF/JAR-контейнере; без проверки целостности это не улика.
+            if extension in {'.null', '.fill'} or signature.startswith(b'PK\x03\x04'):
+                continue
             pos = data.find(signature, 1)  # Начинаем с 1, чтобы не найти основную сигнатуру
             while pos != -1:
+                if len(embedded) >= CARVE_MAX_MATCHES:
+                    self._carve_truncated = True
+                    embedded.sort(key=lambda item: item['offset'])
+                    return embedded
                 embedded.append({
                     'type': file_type,
                     'extension': extension,
@@ -11354,6 +12497,7 @@ class IBToolsTab:
                 })
                 pos = data.find(signature, pos + 1)
 
+        embedded.sort(key=lambda item: item['offset'])
         return embedded
 
     def _check_file_structure(self, path: str, ext: str) -> List[str]:
@@ -11381,8 +12525,14 @@ class IBToolsTab:
                 end = f.read()
 
                 # Проверка окончаний форматов
-                if ext == '.zip' and not end.startswith(b'PK\x05\x06'):
-                    issues.append("Возможно, ZIP-архив обрезан или повреждён")
+                if ext == '.zip':
+                    # EOCD может находиться в последних 65 557 байтах: после него
+                    # допустим комментарий архива, поэтому startswith здесь неверен.
+                    search_tail = max(0, file_size - 65557)
+                    f.seek(search_tail)
+                    zip_tail = f.read()
+                    if b'PK\x05\x06' not in zip_tail:
+                        issues.append("Возможно, ZIP-архив обрезан или повреждён")
 
                 if ext == '.jpg' and not (end[0:2] == b'\xff\xd9' or b'\xff\xd9' in end):
                     issues.append("Возможно, JPEG повреждён (нет конечного маркера)")
@@ -11596,7 +12746,8 @@ class IBToolsTab:
                     result = input_data.encode('utf-8').hex()
 
             elif mode == "hex_decode":
-                result = bytes.fromhex(input_data.replace(' ', '')).decode('utf-8', errors='ignore')
+                text_input = input_data.decode('ascii') if is_file else input_data
+                result = bytes.fromhex(''.join(text_input.split())).decode('utf-8', errors='ignore')
 
             elif mode == "url_encode":
                 import urllib.parse
@@ -11604,7 +12755,8 @@ class IBToolsTab:
 
             elif mode == "url_decode":
                 import urllib.parse
-                result = urllib.parse.unquote(input_data)
+                text_input = input_data.decode('utf-8', errors='ignore') if is_file else input_data
+                result = urllib.parse.unquote(text_input)
 
             elif mode == "html_encode":
                 import html
@@ -11612,14 +12764,18 @@ class IBToolsTab:
 
             elif mode == "html_decode":
                 import html
-                result = html.unescape(input_data)
+                text_input = input_data.decode('utf-8', errors='ignore') if is_file else input_data
+                result = html.unescape(text_input)
 
             elif mode == "unicode_encode":
                 text = input_data if not is_file else input_data.decode('utf-8', errors='ignore')
                 result = text.encode('unicode_escape').decode('ascii')
 
             elif mode == "unicode_decode":
-                result = input_data.encode('ascii').decode('unicode_escape')
+                text_input = input_data.decode('utf-8') if is_file else input_data
+                # Сначала представляем не-ASCII символы как \uXXXX, чтобы
+                # unicode_escape не пытался кодировать строку в cp1251/latin-1.
+                result = text_input.encode('latin-1', 'backslashreplace').decode('unicode_escape')
 
             self.enc_output.insert("1.0", result)
             self.enc_output.config(state='disabled')
@@ -11851,6 +13007,7 @@ class IBToolsTab:
             "exif": {},
             "iptc": {},
             "xmp": {},
+            "png": {},
             "audio": {},
             "pdf": {},
             "office": {},
@@ -11876,7 +13033,7 @@ class IBToolsTab:
             result["warnings"].append(f"Ошибка чтения файла: {e}")
 
         # Изображения
-        if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif']:
+        if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif', '.webp']:
             try:
                 with Image.open(path) as img:
                     result["image"] = {
@@ -11887,33 +13044,57 @@ class IBToolsTab:
                         "info": dict(img.info) if img.info else None
                     }
 
-                    # EXIF для JPEG/TIFF
-                    if ext in ['.jpg', '.jpeg', '.tiff', '.tif']:
-                        exif = img.getexif()
-                        if exif:
-                            for tag_id, value in exif.items():
-                                tag_name = Image.ExifTags.TAGS.get(tag_id, f"Unknown_{tag_id}")
+                    def store_exif(tag_id, value):
+                        tag_name = Image.ExifTags.TAGS.get(tag_id, f"Unknown_{tag_id}")
+                        if isinstance(value, bytes):
+                            value = value.decode('utf-8', errors='replace').strip()
+                        elif isinstance(value, tuple):
+                            value = " × ".join(str(v) for v in value)
+                        result["exif"][tag_name] = value
 
-                                # Обработка сложных типов
-                                if isinstance(value, bytes):
-                                    try:
-                                        value = value.decode('utf-8', errors='ignore').strip()
-                                    except:
-                                        value = f"<bytes:{len(value)}>"
-                                elif isinstance(value, tuple):
-                                    value = " × ".join(str(v) for v in value)
+                    # EXIF есть не только в JPEG/TIFF: PNG eXIf и WebP EXIF
+                    # Pillow также отдаёт через getexif().
+                    exif = img.getexif()
+                    if exif:
+                        for tag_id, value in exif.items():
+                            store_exif(tag_id, value)
+                        for ifd_id in (0x8769, 0xA005):  # ExifIFD и InteropIFD
+                            try:
+                                sub_ifd = exif.get_ifd(ifd_id)
+                            except (KeyError, TypeError, ValueError):
+                                sub_ifd = None
+                            if isinstance(sub_ifd, dict):
+                                for tag_id, value in sub_ifd.items():
+                                    store_exif(tag_id, value)
+                        try:
+                            gps_ifd = exif.get_ifd(0x8825)
+                        except (KeyError, TypeError, ValueError):
+                            gps_ifd = None
+                        if isinstance(gps_ifd, dict) and gps_ifd:
+                            self._parse_gps_data(gps_ifd, result["gps"])
 
-                                result["exif"][tag_name] = value
+                    # XMP (а не служебные PNG-чанки, которые раньше выдавались за XMP)
+                    try:
+                        xmp = img.getxmp()
+                    except Exception:
+                        xmp = None
+                    if isinstance(xmp, dict) and xmp:
+                        result["xmp"].update(xmp)
+                    try:
+                        iptc = img.getiptcinfo() if hasattr(img, 'getiptcinfo') else None
+                    except Exception:
+                        iptc = None
+                    if isinstance(iptc, dict):
+                        for key, value in iptc.items():
+                            if isinstance(value, bytes):
+                                value = value.decode('utf-8', errors='replace')
+                            result["iptc"][str(key)] = value
 
-                                # GPS данные
-                                if tag_id == 0x8825 and isinstance(value, dict):
-                                    self._parse_gps_data(value, result["gps"])
-
-                    # PNG-specific info
+                    # Служебные PNG-чанки — отдельная группа, не XMP.
                     if ext == '.png' and img.info:
                         for key, val in img.info.items():
-                            if key not in ['exif']:
-                                result["xmp"][key] = val
+                            if key.lower() not in ('exif', 'xmp'):
+                                result["png"][key] = val
 
             except Exception as e:
                 result["warnings"].append(f"Ошибка анализа изображения: {e}")
@@ -11952,22 +13133,54 @@ class IBToolsTab:
         # PDF (базовый анализ)
         elif ext == '.pdf':
             try:
+                # /Info обычно находится в конце файла. Читаем начало и хвост
+                # (до 4 МБ каждый), а не только первые 1024 байта.
+                import re
                 with open(path, 'rb') as f:
-                    header = f.read(1024).decode('latin-1', errors='ignore')
-
-                    import re
-                    patterns = {
-                        'Title': r'/Title\s*\(([^)]+)\)',
-                        'Author': r'/Author\s*\(([^)]+)\)',
-                        'Creator': r'/Creator\s*\(([^)]+)\)',
-                        'Producer': r'/Producer\s*\(([^)]+)\)',
-                        'CreationDate': r'/CreationDate\s*\(([^)]+)\)'
-                    }
-
-                    for key, pattern in patterns.items():
-                        match = re.search(pattern, header)
-                        if match:
-                            result["pdf"][key] = match.group(1)
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    if size <= 8 * 1024 * 1024:
+                        f.seek(0)
+                        pdf_data = f.read()
+                    else:
+                        f.seek(0)
+                        head = f.read(4 * 1024 * 1024)
+                        f.seek(max(0, size - 4 * 1024 * 1024))
+                        pdf_data = head + b'\n' + f.read()
+                    pattern = re.compile(
+                        rb'/(Title|Author|Creator|Producer|CreationDate)\s*'
+                        rb'(\((?:\\[\s\S]|[^\\()])*\)|<[0-9A-Fa-f\s]+>)'
+                    )
+                    for match in pattern.finditer(pdf_data):
+                        key = match.group(1).decode('ascii')
+                        if key in result["pdf"]:
+                            continue
+                        raw = match.group(2)
+                        if raw.startswith(b'('):
+                            value_bytes = raw[1:-1]
+                            value_bytes = re.sub(
+                                rb'\\([nrtbf()\\])',
+                                lambda m: {b'n': b'\n', b'r': b'\r', b't': b'\t',
+                                           b'b': b'\b', b'f': b'\f'}.get(m.group(1), m.group(1)),
+                                value_bytes,
+                            )
+                            if value_bytes.startswith((b'\xfe\xff', b'\xff\xfe')):
+                                text = value_bytes.decode('utf-16', errors='replace')
+                            else:
+                                text = value_bytes.decode('utf-8', errors='replace')
+                        else:
+                            hex_data = re.sub(rb'\s+', b'', raw[1:-1])
+                            if len(hex_data) % 2:
+                                hex_data += b'0'
+                            try:
+                                value_bytes = bytes.fromhex(hex_data.decode('ascii'))
+                            except ValueError:
+                                continue
+                            if value_bytes.startswith((b'\xfe\xff', b'\xff\xfe')):
+                                text = value_bytes.decode('utf-16', errors='replace')
+                            else:
+                                text = value_bytes.decode('utf-8', errors='replace')
+                        result["pdf"][key] = text.lstrip('\ufeff')
 
             except Exception as e:
                 result["warnings"].append(f"Ошибка анализа PDF: {e}")
@@ -11979,8 +13192,20 @@ class IBToolsTab:
                 import xml.etree.ElementTree as ET
 
                 with zipfile.ZipFile(path, 'r') as zip_ref:
-                    if 'docProps/core.xml' in zip_ref.namelist():
-                        core_xml = zip_ref.read('docProps/core.xml')
+                    try:
+                        core_info = zip_ref.getinfo('docProps/core.xml')
+                    except KeyError:
+                        core_info = None
+                    if core_info is not None:
+                        # ZipInfo.file_size контролируется архивом, поэтому
+                        # ограничиваем фактически распакованные байты.
+                        with zip_ref.open(core_info) as core_stream:
+                            core_xml = core_stream.read(OFFICE_METADATA_MAX_XML_BYTES + 1)
+                        if len(core_xml) > OFFICE_METADATA_MAX_XML_BYTES:
+                            raise ValueError(
+                                "docProps/core.xml превышает безопасный лимит "
+                                f"{OFFICE_METADATA_MAX_XML_BYTES // (1024 * 1024)} МБ"
+                            )
                         root = ET.fromstring(core_xml)
 
                         ns = {
@@ -12005,6 +13230,8 @@ class IBToolsTab:
             # LatRef и Latitude
             if 1 in gps_info and 2 in gps_info:
                 lat_ref = gps_info[1]
+                if isinstance(lat_ref, bytes):
+                    lat_ref = lat_ref.decode('ascii', errors='ignore')
                 lat_val = gps_info[2]
 
                 if isinstance(lat_val, tuple) and len(lat_val) == 3:
@@ -12026,6 +13253,8 @@ class IBToolsTab:
             # LonRef и Longitude
             if 3 in gps_info and 4 in gps_info:
                 lon_ref = gps_info[3]
+                if isinstance(lon_ref, bytes):
+                    lon_ref = lon_ref.decode('ascii', errors='ignore')
                 lon_val = gps_info[4]
 
                 if isinstance(lon_val, tuple) and len(lon_val) == 3:
@@ -12047,8 +13276,16 @@ class IBToolsTab:
             # Altitude
             if 6 in gps_info:
                 alt = gps_info[6]
-                if isinstance(alt, tuple):
-                    alt = alt[0] / alt[1] if alt[1] else 0
+                try:
+                    if isinstance(alt, tuple):
+                        alt = alt[0] / alt[1] if alt[1] else 0
+                    else:
+                        alt = float(alt)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    alt = 0
+                # GPSAltitudeRef: 0 — над уровнем моря, 1 — ниже.
+                if gps_info.get(5, 0) in (1, b'\x01'):
+                    alt = -alt
                 target["altitude_m"] = round(alt, 2)
 
         except Exception:
@@ -12066,6 +13303,7 @@ class IBToolsTab:
         groups = [
             ("📁 Файл", data.get("file", {})),
             ("🖼️ Изображение", data.get("image", {})),
+            ("🔖 PNG-информация", data.get("png", {})),
             ("📷 EXIF", data.get("exif", {})),
             ("🏷️ IPTC", data.get("iptc", {})),
             ("📄 XMP", data.get("xmp", {})),
@@ -12216,7 +13454,7 @@ class IBToolsTab:
                     writer = csv.writer(f)
                     writer.writerow(["Группа", "Ключ", "Значение", "Тип"])
 
-                    for group_name in ["file", "image", "exif", "iptc", "xmp", "audio", "pdf", "office", "gps"]:
+                    for group_name in ["file", "image", "png", "exif", "iptc", "xmp", "audio", "pdf", "office", "gps"]:
                         group_data = self.current_metadata.get(group_name, {})
                         for key, value in group_data.items():
                             writer.writerow([group_name, key, self._format_metadata_value(value), type(value).__name__])
@@ -12227,7 +13465,7 @@ class IBToolsTab:
                     f.write(f"File: {self.current_metadata.get('file', {}).get('name', 'Unknown')}\n")
                     f.write("=" * 60 + "\n")
 
-                    for group_name in ["file", "image", "exif", "iptc", "xmp", "audio", "pdf", "office", "gps"]:
+                    for group_name in ["file", "image", "png", "exif", "iptc", "xmp", "audio", "pdf", "office", "gps"]:
                         group_data = self.current_metadata.get(group_name, {})
                         if group_data:
                             f.write(f"### {group_name.upper()} ###\n")
@@ -12756,6 +13994,7 @@ class IBToolsTab:
 
         try:
             self.strings_tree.delete(*self.strings_tree.get_children())
+            self._strings_full_by_item = {}
 
             with open(path, 'rb') as f:
                 data = f.read()
@@ -12775,6 +14014,24 @@ class IBToolsTab:
             if self.strings_utf8.get():
                 strings_found.extend(self._extract_utf8_strings(data, min_len))
 
+            # Одна и та же строка может быть найдена разными кодировками.
+            # Убираем дубли, только если их байтовые диапазоны пересекаются:
+            # одинаковый текст в разных местах файла — самостоятельная находка.
+            unique_strings = []
+            seen_strings = {}
+            for offset, string in sorted(strings_found, key=lambda item: item[0]):
+                byte_len = max(
+                    len(string.encode('utf-8', errors='replace')),
+                    len(string.encode('utf-16-le', errors='replace')),
+                )
+                intervals = seen_strings.setdefault(string, [])
+                if any(old_start < offset + byte_len and offset < old_end
+                       for old_start, old_end in intervals):
+                    continue
+                intervals.append((offset, offset + max(byte_len, 1)))
+                unique_strings.append((offset, string))
+            strings_found = unique_strings
+
             # Сортировка по смещению
             strings_found.sort(key=lambda x: x[0])
 
@@ -12791,11 +14048,12 @@ class IBToolsTab:
 
             # Вставка в таблицу
             for offset, string in strings_found:
-                self.strings_tree.insert("", tk.END, values=(
+                item_id = self.strings_tree.insert("", tk.END, values=(
                     f"0x{offset:08X}",
                     string[:100],  # Обрезаем длинные строки
                     len(string)
                 ))
+                self._strings_full_by_item[item_id] = string
 
             getattr(self.app, 'show_toast', lambda x: None)(f"✅ Найдено {len(strings_found)} строк")
 
@@ -12823,56 +14081,114 @@ class IBToolsTab:
 
         return strings
 
+    @staticmethod
+    def _is_plausible_utf16_char(char: str) -> bool:
+        """Допускает осмысленный текст (ASCII/латиница/кириллица), отсекая
+        случайные CJK-иероглифы при неверном порядке байт."""
+        if char == ' ':
+            return True
+        code = ord(char)
+        if 0x20 <= code <= 0x7E:
+            return True
+        if 0x00A0 <= code <= 0x024F or 0x0370 <= code <= 0x052F:
+            return True  # Latin-1/Extended, греческий, кириллица
+        return False
+
     def _extract_utf16_strings(self, data: bytes, min_len: int) -> list:
-        """Извлекает UTF-16 LE строки"""
+        """Извлекает UTF-16 LE/BE строки (включая не-ASCII) с обоих выравниваний."""
         strings = []
-        i = 0
-
-        while i < len(data) - 1:
-            if data[i + 1] == 0 and 32 <= data[i] <= 126:
-                start_offset = i
-                current_string = ""
-
-                while i < len(data) - 1:
-                    if data[i + 1] == 0 and 32 <= data[i] <= 126:
-                        current_string += chr(data[i])
-                        i += 2
-                    else:
-                        break
-
-                if len(current_string) >= min_len:
-                    strings.append((start_offset, current_string))
-            else:
-                i += 2
-
-        return strings
-
-    def _extract_utf8_strings(self, data: bytes, min_len: int) -> list:
-        """Извлекает UTF-8 строки"""
-        strings = []
-        i = 0
-
-        while i < len(data):
-            try:
-                if data[i] < 128 and 32 <= data[i] <= 126:
-                    start_offset = i
-                    current_string = ""
-
-                    while i < len(data):
-                        if data[i] < 128 and 32 <= data[i] <= 126:
-                            current_string += chr(data[i])
-                            i += 1
+        byte_len = len(data)
+        for encoding in ('utf-16-le', 'utf-16-be'):
+            for alignment in (0, 1):
+                i = alignment
+                while i + 1 < byte_len:
+                    start = i
+                    chars = []
+                    while i + 1 < byte_len:
+                        try:
+                            char = data[i:i + 2].decode(encoding)
+                        except UnicodeDecodeError:
+                            break
+                        # Пробел разрешён внутри строки, управляющие символы
+                        # (включая NUL) служат границей.
+                        if self._is_plausible_utf16_char(char):
+                            chars.append(char)
+                            i += 2
                         else:
                             break
+                    if len(chars) >= min_len:
+                        text = ''.join(chars)
+                        strings.append((start, text))
+                    if i == start:
+                        i += 2
+        # При неверном порядке байт ASCII-строка превращается в её суффикс со
+        # сдвигом на 1 байт (LE→BE). Такой суффикс целиком содержится в уже
+        # найденной строке — убираем дубликат.
+        filtered = []
+        accepted_ranges = []
+        # В одном байтовом диапазоне строка имеет единственную верную
+        # интерпретацию; пересекающиеся варианты — артефакт сдвига.
+        for start, text in sorted(strings, key=lambda item: (item[0], -len(item[1]))):
+            end = start + len(text) * 2
+            if any(start < old_end and old_start < end for old_start, old_end in accepted_ranges):
+                continue
+            accepted_ranges.append((start, end))
+            filtered.append((start, text))
+        return filtered
 
-                    if len(current_string) >= min_len:
-                        strings.append((start_offset, current_string))
+    def _extract_utf8_strings(self, data: bytes, min_len: int) -> list:
+        """Извлекает печатные ASCII/UTF-8 последовательности, включая многобайтные."""
+        strings = []
+        i = 0
+        byte_len = len(data)
+        while i < len(data):
+            start_offset = i
+            chars = []
+            while i < byte_len:
+                byte = data[i]
+                if byte < 128:
+                    if 32 <= byte <= 126:
+                        chars.append(chr(byte))
+                        i += 1
+                        continue
+                    break
+                if 0xC2 <= byte <= 0xDF:
+                    width = 2
+                elif 0xE0 <= byte <= 0xEF:
+                    width = 3
+                elif 0xF0 <= byte <= 0xF4:
+                    width = 4
                 else:
-                    i += 1
-            except:
+                    break
+                if i + width > byte_len:
+                    break
+                try:
+                    char = data[i:i + width].decode("utf-8")
+                except UnicodeDecodeError:
+                    break
+                if not char.isprintable():
+                    break
+                chars.append(char)
+                i += width
+            # Чистый ASCII возвращаем и здесь: метод остаётся самостоятельным
+            # UTF-8/ASCII-сканером, а дубли с ASCII-сканером устраняются в
+            # _extract_strings по пересечению байтовых диапазонов.
+            if len(chars) >= min_len:
+                strings.append((start_offset, "".join(chars)))
+            if i == start_offset:
                 i += 1
-
         return strings
+
+    def _full_string_for_item(self, item_id: str, display_values) -> str:
+        return getattr(self, "_strings_full_by_item", {}).get(item_id, display_values[1])
+
+    def _all_extracted_strings_text(self) -> str:
+        text = ""
+        for item_id in self.strings_tree.get_children():
+            values = self.strings_tree.item(item_id, 'values')
+            if len(values) >= 2:
+                text += f"{values[0]}: {self._full_string_for_item(item_id, values)}\n"
+        return text
 
     def copy_strings_selected(self):
         """Копирует выбранную строку"""
@@ -12885,16 +14201,12 @@ class IBToolsTab:
         values = item['values']
         if len(values) >= 2:
             self.parent.clipboard_clear()
-            self.parent.clipboard_append(values[1])
+            self.parent.clipboard_append(self._full_string_for_item(selection[0], values))
             getattr(self.app, 'show_toast', lambda x: None)("✅ Строка скопирована")
 
     def copy_all_strings(self):
         """Копирует все строки"""
-        text = ""
-        for item in self.strings_tree.get_children():
-            values = self.strings_tree.item(item, 'values')
-            if len(values) >= 2:
-                text += f"{values[0]}: {values[1]}\n"
+        text = self._all_extracted_strings_text()
 
         if text:
             self.parent.clipboard_clear()
@@ -12903,11 +14215,7 @@ class IBToolsTab:
 
     def save_strings(self):
         """Сохраняет строки в файл"""
-        text = ""
-        for item in self.strings_tree.get_children():
-            values = self.strings_tree.item(item, 'values')
-            if len(values) >= 2:
-                text += f"{values[0]}: {values[1]}\n"
+        text = self._all_extracted_strings_text()
 
         if not text:
             messagebox.showwarning("⚠️ Внимание", "Нет строк для сохранения")
@@ -13000,31 +14308,40 @@ class IBToolsTab:
             from PIL import Image
             import numpy as np
 
-            img = Image.open(path)
-            img_array = np.array(img)
+            with Image.open(path) as img:
+                img.load()
+                img_width, img_height, img_mode = img.width, img.height, img.mode
+                if img.mode not in ('RGB', 'RGBA', 'L'):
+                    img = img.convert('RGB')
+                img_array = np.array(img)
 
             self.steg_result_text.delete("1.0", tk.END)
             report = "=" * 60 + "\n"
             report += "🔍 ОТЧЁТ СТЕГАНОАНАЛИЗА\n"
             report += "=" * 60 + "\n\n"
             report += f"📁 Файл: {os.path.basename(path)}\n"
-            report += f"📏 Размер: {img.width}x{img.height}\n"
-            report += f"🎨 Режим: {img.mode}\n\n"
+            report += f"📏 Размер: {img_width}x{img_height}\n"
+            report += f"🎨 Режим: {img_mode}\n"
+            report += "ℹ️ Результаты — статистические признаки, а не доказательство. " \
+                      "Альфа-канал исключён из LSB-тестов.\n\n"
 
             # Chi-Square анализ
             if self.steg_chi_square.get():
                 report += "-" * 60 + "\n"
-                report += "📊 CHI-SQUARE АНАЛИЗ\n"
+                report += "📊 ПАРНЫЙ CHI-SQUARE АНАЛИЗ (Уэстфельд—Пфитцман)\n"
                 report += "-" * 60 + "\n"
 
-                chi_square_stat, p_value = self._chi_square_analysis(img_array)
-                report += f"Chi-square статистика: {chi_square_stat:.4f}\n"
-                report += f"P-value: {p_value:.6f}\n"
-
-                if p_value < 0.05:
-                    report += "⚠️ ВЫВОД: Возможное наличие скрытых данных!\n"
-                else:
-                    report += "✅ ВЫВОД: Скрытые данные не обнаружены\n"
+                chi = FileAnalyzer.analyze_lsb_chi_square(img_array)
+                report += f"χ² статистика: {chi['chi_square']:.4f}\n"
+                report += f"Степени свободы: {chi['degrees_of_freedom']}\n"
+                report += f"P-value: {chi['p_value']:.6f}\n"
+                report += f"Активных пар: {chi['active_pairs']}; значений: {chi.get('sample_values', 0)}\n"
+                for channel in chi.get('channels', []):
+                    report += (
+                        f"  Канал {channel['channel']}: χ²={channel['chi_square']:.3f}, "
+                        f"df={channel['degrees_of_freedom']}, p={channel['p_value']:.6f}\n"
+                    )
+                report += f"Вывод: {chi['interpretation']}\n"
                 report += "\n"
 
             # RS-анализ
@@ -13034,15 +14351,15 @@ class IBToolsTab:
                 report += "-" * 60 + "\n"
 
                 rs_result = self._rs_analysis(img_array)
-                report += f"R+M: {rs_result['rpm']:.4f}\n"
-                report += f"R-M: {rs_result['rmm']:.4f}\n"
-                report += f"S+M: {rs_result['spm']:.4f}\n"
-                report += f"S-M: {rs_result['smm']:.4f}\n"
-
-                if abs(rs_result['rpm'] - rs_result['rmm']) > 0.05:
-                    report += "⚠️ ВЫВОД: Возможное наличие LSB-стеганографии!\n"
+                report += f"R_M: {rs_result['r_plus']:.4f} | S_M: {rs_result['s_plus']:.4f}\n"
+                report += f"R_-M: {rs_result['r_minus']:.4f} | S_-M: {rs_result['s_minus']:.4f}\n"
+                report += f"Асимметрия R_M−S_M: {rs_result['imbalance']:+.4f}\n"
+                estimate = rs_result.get('estimated_payload_rate')
+                if estimate is None:
+                    report += "Оценка доли вложения: недоступна (условия применимости не выполнены)\n"
                 else:
-                    report += "✅ ВЫВОД: LSB-стеганография не обнаружена\n"
+                    report += f"Оценка доли изменённых LSB: {estimate * 100:.1f}%\n"
+                report += f"Вывод: {rs_result['interpretation']}\n"
                 report += "\n"
 
             # Визуальный анализ
@@ -13054,10 +14371,25 @@ class IBToolsTab:
                 lsb_entropy = self._analyze_lsb_planes(img_array)
                 report += f"Энтропия LSB плоскости: {lsb_entropy:.4f}\n"
 
-                if lsb_entropy > 0.95:
-                    report += "⚠️ ВЫВОД: LSB плоскость выглядит случайной (возможно шифрование/стеганография)\n"
+                if lsb_entropy > 0.99:
+                    report += "⚠️ ВЫВОД: LSB-плоскость почти равновероятна — совместимо с шифрованием/стеганографией, но также с шумом и насыщенными градиентами\n"
                 else:
-                    report += "✅ ВЫВОД: LSB плоскость имеет структуру\n"
+                    report += "ℹ️ ВЫВОД: В LSB-плоскости есть структура; это не исключает частичное или адаптивное вложение\n"
+                report += "Визуальный тест оценивает только энтропию бинарной плоскости и не является детектором.\n"
+                report += "\n"
+
+            # Гистограмма — ранее флажок существовал, но раздел не строился.
+            if self.steg_histogram.get():
+                report += "-" * 60 + "\n"
+                report += "📊 ГИСТОГРАММНЫЙ АНАЛИЗ\n"
+                report += "-" * 60 + "\n"
+                hist = FileAnalyzer.analyze_histogram(img_array)
+                report += f"Значений: {hist.get('sample_values', 0)}\n"
+                report += f"Пиков: {hist['peaks_count']} | Провалов: {hist['valleys_count']}\n"
+                report += f"Периодичность: {hist['periodicity_score']:.4f}\n"
+                report += f"χ² равномерности: {hist['chi_square_statistic']:.3f}, p={hist['chi_square_pvalue']:.6f}\n"
+                report += f"Вывод: {hist['interpretation']}\n"
+                report += "Равномерная гистограмма неспецифична (шум, шифр, градиент); оценивайте вместе с парным χ² и RS.\n"
                 report += "\n"
 
             self.steg_result_text.insert("1.0", report)
@@ -13067,69 +14399,28 @@ class IBToolsTab:
             messagebox.showerror("❌ Ошибка", f"Не удалось выполнить анализ: {str(e)}")
 
     def _chi_square_analysis(self, img_array: np.ndarray) -> tuple:
-        """Chi-square анализ"""
-        import scipy.stats as stats
-
-        if len(img_array.shape) == 3:
-            img_array = img_array[:, :, 0]  # Берём один канал
-
-        # Группируем значения по парам (0,1), (2,3), ...
-        pairs = img_array // 2
-        observed = np.bincount(pairs.flatten(), minlength=128)
-
-        # Ожидаемое распределение (равномерное)
-        total = observed.sum()
-        expected = np.full(128, total / 128)
-
-        # Chi-square статистика
-        chi2_stat, p_value = stats.chisquare(observed, expected)
-
-        return chi2_stat, p_value
+        """Совместимая обёртка: парный χ², возвращает (статистика, p)."""
+        result = FileAnalyzer.analyze_lsb_chi_square(img_array)
+        return result['chi_square'], result['p_value']
 
     def _rs_analysis(self, img_array: np.ndarray) -> dict:
-        """RS-анализ"""
-        if len(img_array.shape) == 3:
-            img_array = img_array[:, :, 0]
-
-        # Упрощённая версия RS-анализа
-        h, w = img_array.shape
-
-        rpm = rmm = spm = smm = 0
-        total = 0
-
-        for i in range(0, h - 1, 2):
-            for j in range(0, w - 1, 2):
-                block = img_array[i:i + 2, j:j + 2]
-
-                # Регулярные группы
-                if np.all(block % 2 == 0) or np.all(block % 2 == 1):
-                    rpm += 1
-                # Сингулярные группы
-                else:
-                    spm += 1
-
-                total += 1
-
-        if total > 0:
-            rpm /= total
-            spm /= total
-
-        return {
-            'rpm': rpm,
-            'rmm': 1 - rpm,
-            'spm': spm,
-            'smm': 1 - spm
-        }
+        """Совместимая обёртка реального RS-анализа (без подсчёта чётности)."""
+        return FileAnalyzer.analyze_rs(img_array)
 
     def _analyze_lsb_planes(self, img_array: np.ndarray) -> float:
         """Анализирует энтропию LSB плоскости"""
         import math
         from collections import Counter
 
-        lsb_plane = img_array & 1
+        arr = np.asarray(img_array)
+        if arr.ndim == 3:
+            arr = arr[:, :, :min(3, arr.shape[2])]
+        lsb_plane = (arr & 1).reshape(-1)
 
-        counter = Counter(lsb_plane.flatten())
-        total = len(lsb_plane.flatten())
+        counter = Counter(lsb_plane)
+        total = len(lsb_plane)
+        if total == 0:
+            return 0.0
 
         entropy = 0.0
         for count in counter.values():
@@ -13219,101 +14510,54 @@ class IBToolsTab:
     def analyze_pe(self):
         """Анализирует PE файл"""
         path = self.pe_file_path.get()
-        if not path or not os.path.exists(path):
+        if not path or not os.path.isfile(path):
             messagebox.showwarning("⚠️ Ошибка", "Файл не выбран или не существует")
             return
 
         try:
             self.pe_result_text.delete("1.0", tk.END)
-            report = "=" * 60 + "\n"
-            report += "💾 PE ФАЙЛ - АНАЛИЗ ЗАГОЛОВКА\n"
-            report += "=" * 60 + "\n\n"
+            info = FileAnalyzer.parse_pe_header(path)
+            magic_name = "PE32+" if info['is_pe32_plus'] else "PE32"
+            report = "=" * 62 + "\n"
+            report += "💾 PE/COFF — АНАЛИЗ ЗАГОЛОВКА\n"
+            report += "=" * 62 + "\n\n"
+            report += f"Файл: {os.path.basename(path)}\n"
+            report += f"Размер: {info['file_size']:,} байт\n"
+            report += f"DOS-сигнатура: MZ; PE Offset: 0x{info['pe_offset']:08X}\n"
+            report += f"Архитектура: {info['machine_name']}\n"
+            report += f"Тип файла: {magic_name}; {'DLL' if info['is_dll'] else 'EXE/другой PE-образ'}\n"
+            if 0 <= info['timestamp'] <= 0xFFFFFFFF:
+                report += f"Timestamp (локальное время): {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(info['timestamp']))}\n"
+            report += f"Секций: {info['num_sections']}; размер Optional Header: {info['optional_size']} байт (разобран корректно)\n"
+            report += f"Точка входа: RVA 0x{info['entry_rva']:08X}"
+            report += f" → секция {info['entry_section']}\n" if info['entry_section'] else " → не сопоставлена с секцией\n"
+            report += f"ImageBase: 0x{info['image_base']:X}\n\n"
 
-            with open(path, 'rb') as f:
-                # DOS заголовок
-                dos_header = f.read(64)
+            report += "📋 СЕКЦИИ\n" + "-" * 62 + "\n"
+            for section in info['sections']:
+                report += f"\n{section['name'] or '<без имени>'}:\n"
+                report += f"  Virtual Size: 0x{section['virtual_size']:08X} | Virtual Address: 0x{section['virtual_addr']:08X}\n"
+                report += f"  Raw Size:     0x{section['raw_size']:08X} | Raw Address:     0x{section['raw_addr']:08X}\n"
+                report += f"  Права/тип: {', '.join(section['flags']) or 'не указаны'}\n"
 
-                # Проверка MZ сигнатуры
-                if dos_header[:2] != b'MZ':
-                    report += "❌ ОШИБКА: Неверная сигнатура (не MZ)\n"
-                    self.pe_result_text.insert("1.0", report)
-                    messagebox.showwarning("⚠️ Ошибка", "Файл не является PE файлом")
-                    return
+            report += "\n📋 ЗАЩИТНЫЕ ФЛАГИ ЗАГОЛОВКА\n" + "-" * 62 + "\n"
+            report += f"NX/DEP (NX_COMPAT): {'установлен' if info['has_nx'] else 'НЕ установлен'}\n"
+            report += f"ASLR (DYNAMIC_BASE): {'установлен' if info['has_aslr'] else 'НЕ установлен'}\n"
+            report += f"Control Flow Guard: {'установлен' if info['has_cfg'] else 'НЕ установлен'}\n"
+            report += f"Таблица сертификатов Authenticode: {'присутствует (НЕ проверена криптографически)' if info['has_certificate'] else 'отсутствует'}\n"
+            report += "Флаги заголовка не гарантируют включение ASLR/DEP/CFG в системе. PE-разбор не заменяет антивирусную проверку.\n"
 
-                report += "📋 DOS ЗАГОЛОВОК\n"
-                report += "-" * 60 + "\n"
-                report += f"Сигнатура: MZ (валидно)\n"
-
-                # PE offset
-                pe_offset = struct.unpack('<I', dos_header[60:64])[0]
-                report += f"PE Offset: 0x{pe_offset:08X}\n\n"
-
-                # Переход к PE заголовку
-                f.seek(pe_offset)
-                pe_sig = f.read(4)
-
-                if pe_sig != b'PE\x00\x00':
-                    report += "❌ ОШИБКА: Неверная PE сигнатура\n"
-                    self.pe_result_text.insert("1.0", report)
-                    return
-
-                report += "📋 PE ЗАГОЛОВОК\n"
-                report += "-" * 60 + "\n"
-                report += f"Сигнатура: PE\\0\\0 (валидно)\n"
-
-                # COFF заголовок
-                coff_header = f.read(20)
-                machine = struct.unpack('<H', coff_header[0:2])[0]
-                num_sections = struct.unpack('<H', coff_header[2:4])[0]
-                timestamp = struct.unpack('<I', coff_header[4:8])[0]
-
-                machines = {
-                    0x14c: "IMAGE_FILE_MACHINE_I386 (x86)",
-                    0x8664: "IMAGE_FILE_MACHINE_AMD64 (x64)",
-                    0x1c0: "IMAGE_FILE_MACHINE_ARM",
-                    0xaa64: "IMAGE_FILE_MACHINE_ARM64"
-                }
-
-                report += f"Machine: {machines.get(machine, f'Unknown (0x{machine:04X})')}\n"
-                report += f"Количество секций: {num_sections}\n"
-                report += f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(timestamp))}\n\n"
-
-                # Optional header
-                opt_header = f.read(240)
-                magic = struct.unpack('<H', opt_header[0:2])[0]
-
-                magic_types = {
-                    0x10b: "PE32",
-                    0x20b: "PE32+",
-                    0x107: "ROM"
-                }
-
-                report += "📋 OPTIONAL HEADER\n"
-                report += "-" * 60 + "\n"
-                report += f"Magic: {magic_types.get(magic, f'Unknown (0x{magic:04X})')}\n"
-
-                # Секции
-                report += "\n📋 СЕКЦИИ\n"
-                report += "-" * 60 + "\n"
-
-                for i in range(num_sections):
-                    section_header = f.read(40)
-                    name = section_header[0:8].rstrip(b'\x00').decode('ascii', errors='ignore')
-                    virtual_size = struct.unpack('<I', section_header[8:12])[0]
-                    virtual_addr = struct.unpack('<I', section_header[12:16])[0]
-                    raw_size = struct.unpack('<I', section_header[16:20])[0]
-                    raw_addr = struct.unpack('<I', section_header[20:24])[0]
-
-                    report += f"\n{name}:\n"
-                    report += f"  Virtual Size: 0x{virtual_size:08X}\n"
-                    report += f"  Virtual Addr: 0x{virtual_addr:08X}\n"
-                    report += f"  Raw Size: 0x{raw_size:08X}\n"
-                    report += f"  Raw Addr: 0x{raw_addr:08X}\n"
-
-                self.pe_result_text.insert("1.0", report)
-                getattr(self.app, 'show_toast', lambda x: None)("✅ Анализ завершён")
+            report += "\n📋 ПРЕДУПРЕЖДЕНИЯ\n" + "-" * 62 + "\n"
+            if info['warnings']:
+                report += "\n".join(f"⚠️ {item}" for item in info['warnings'])
+            else:
+                report += "Структурных аномалий в разобранных полях не обнаружено."
+            report += "\n"
+            self.pe_result_text.insert("1.0", report)
+            getattr(self.app, 'show_toast', lambda x: None)("✅ Анализ завершён")
 
         except Exception as e:
+            self.pe_result_text.insert("1.0", f"❌ Ошибка разбора PE: {e}\n")
             messagebox.showerror("❌ Ошибка", f"Не удалось проанализировать файл: {str(e)}")
 
     def copy_pe_report(self):
@@ -13411,57 +14655,167 @@ class IBToolsTab:
             return
 
         try:
-            self.archive_tree.delete(*self.archive_tree.get_children())
-
             ext = os.path.splitext(path)[1].lower()
+            if ext in ['.zip', '.tar', '.gz', '.bz2'] and os.path.getsize(path) > ARCHIVE_MAX_INPUT_BYTES:
+                raise ValueError(
+                    "Архив больше безопасного лимита "
+                    f"{ARCHIVE_MAX_INPUT_BYTES // (1024 * 1024)} МБ и не будет открыт."
+                )
 
+            notice = None
             if ext == '.zip':
-                self._analyze_zip(path)
+                notice = self._analyze_zip(path)
             elif ext in ['.tar', '.gz', '.bz2']:
-                self._analyze_tar(path)
+                notice = self._analyze_tar(path)
             else:
                 messagebox.showinfo("ℹ️ Информация", f"Формат {ext} пока не поддерживается")
                 return
 
+            if notice:
+                messagebox.showwarning("⚠️ Ограничение списка", notice)
             getattr(self.app, 'show_toast', lambda x: None)("✅ Анализ завершён")
 
         except Exception as e:
             messagebox.showerror("❌ Ошибка", f"Не удалось проанализировать архив: {str(e)}")
 
+    @staticmethod
+    def _check_zip_listing_limits(path: str) -> int:
+        """Проверяет EOCD до открытия ZipFile, чтобы не загрузить огромный каталог."""
+        import struct
+
+        file_size = os.path.getsize(path)
+        if file_size > ARCHIVE_MAX_INPUT_BYTES:
+            raise ValueError(
+                "ZIP-архив превышает безопасный лимит "
+                f"{ARCHIVE_MAX_INPUT_BYTES // (1024 * 1024)} МБ."
+            )
+
+        with open(path, 'rb') as archive_file:
+            tail_start = max(0, file_size - 65557)
+            archive_file.seek(tail_start)
+            tail = archive_file.read()
+            candidate = tail.rfind(b'PK\x05\x06')
+            while candidate != -1:
+                if candidate + 22 <= len(tail):
+                    (comment_len,) = struct.unpack_from('<H', tail, candidate + 20)
+                    if candidate + 22 + comment_len == len(tail):
+                        break
+                candidate = tail.rfind(b'PK\x05\x06', 0, candidate)
+            if candidate == -1 or candidate + 22 > len(tail):
+                raise zipfile.BadZipFile("Не найден корректный конец центрального каталога ZIP")
+
+            (_, _, _, _, entries_total, cd_size, cd_offset, _) = struct.unpack_from(
+                '<4s4H2LH', tail, candidate
+            )
+
+            if entries_total == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+                eocd_offset = tail_start + candidate
+                if eocd_offset < 20:
+                    raise zipfile.BadZipFile("Некорректный ZIP64: отсутствует локатор")
+                archive_file.seek(eocd_offset - 20)
+                locator = archive_file.read(20)
+                if len(locator) < 20:
+                    raise zipfile.BadZipFile("Некорректный ZIP64: локатор обрезан")
+                locator_sig, _, zip64_offset, _ = struct.unpack('<4sLQL', locator)
+                if locator_sig != b'PK\x06\x07' or zip64_offset + 56 > file_size:
+                    raise zipfile.BadZipFile("Некорректный ZIP64: неверный локатор")
+                archive_file.seek(zip64_offset)
+                zip64_record = archive_file.read(56)
+                if len(zip64_record) < 56 or zip64_record[:4] != b'PK\x06\x06':
+                    raise zipfile.BadZipFile("Некорректный ZIP64: не найдена запись EOCD")
+                entries_total = struct.unpack_from('<Q', zip64_record, 32)[0]
+                cd_size = struct.unpack_from('<Q', zip64_record, 40)[0]
+
+        if entries_total > ARCHIVE_MAX_ENTRIES:
+            raise ValueError(
+                f"ZIP содержит {entries_total:,} записей; безопасный лимит — "
+                f"{ARCHIVE_MAX_ENTRIES:,}."
+            )
+        if cd_size > ARCHIVE_MAX_CENTRAL_DIRECTORY_BYTES:
+            raise ValueError(
+                "Центральный каталог ZIP больше безопасного лимита "
+                f"{ARCHIVE_MAX_CENTRAL_DIRECTORY_BYTES // (1024 * 1024)} МБ."
+            )
+        return entries_total
+
     def _analyze_zip(self, path: str):
-        """Анализирует ZIP архив"""
+        """Анализирует ZIP архив, выводя ограниченное число строк."""
         import zipfile
 
+        self.archive_tree.delete(*self.archive_tree.get_children())
+        expected_entries = self._check_zip_listing_limits(path)
         with zipfile.ZipFile(path, 'r') as zf:
-            for info in zf.infolist():
-                size = info.file_size
-                compressed = info.compress_size
-                ratio = (1 - compressed / size * 100) if size > 0 else 0
+            infos = zf.infolist()
+        notice = None
+        if len(infos) > ARCHIVE_MAX_ENTRIES or expected_entries > ARCHIVE_MAX_ENTRIES:
+            notice = f"Показаны только первые {ARCHIVE_MAX_ENTRIES} записей ZIP."
+        total_uncompressed = 0
+        for info in infos[:ARCHIVE_MAX_ENTRIES]:
+            total_uncompressed += max(info.file_size, 0)
+            if total_uncompressed > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+                notice = (
+                    "Список ZIP остановлен: суммарный распакованный размер "
+                    "превышает безопасный лимит."
+                )
+                break
+            size = info.file_size
+            compressed = info.compress_size
+            ratio = (1 - compressed / size) * 100 if size > 0 else 0
 
-                date = f"{info.date_time[0]}-{info.date_time[1]}-{info.date_time[2]} {info.date_time[3]}:{info.date_time[4]}"
+            date = f"{info.date_time[0]}-{info.date_time[1]}-{info.date_time[2]} {info.date_time[3]}:{info.date_time[4]}"
 
-                self.archive_tree.insert("", tk.END, values=(
-                    info.filename,
-                    f"{size:,} B",
-                    f"{ratio:.1f}%" if ratio > 0 else "0%",
-                    date
-                ))
+            self.archive_tree.insert("", tk.END, values=(
+                info.filename,
+                f"{size:,} B",
+                f"{ratio:.1f}%" if ratio > 0 else "0%",
+                date
+            ))
+        return notice
 
     def _analyze_tar(self, path: str):
-        """Анализирует TAR архив"""
+        """Анализирует TAR-архив потоково, не распаковывая его целиком."""
         import tarfile
 
-        with tarfile.open(path, 'r:*') as tf:
-            for member in tf.getmembers():
-                size = member.size
-                date = time.strftime('%Y-%m-%d %H:%M', time.localtime(member.mtime))
+        self.archive_tree.delete(*self.archive_tree.get_children())
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ['.gz', '.bz2']:
+            try:
+                is_tar = tarfile.is_tarfile(path)
+            except (tarfile.TarError, OSError, EOFError):
+                is_tar = False
+            if not is_tar:
+                raise ValueError(
+                    "Файл является одиночным сжатым файлом, а не TAR-архивом; "
+                    "список его содержимого не поддерживается."
+                )
 
-                self.archive_tree.insert("", tk.END, values=(
-                    member.name,
-                    f"{size:,} B",
-                    "-",
-                    date
-                ))
+        rows = []
+        notice = None
+        count = 0
+        total_uncompressed = 0
+        try:
+            with tarfile.open(path, 'r:*') as tf:
+                for member in tf:
+                    if count >= ARCHIVE_MAX_ENTRIES:
+                        notice = f"Показаны только первые {ARCHIVE_MAX_ENTRIES} записей TAR."
+                        break
+                    if total_uncompressed + max(member.size, 0) > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+                        notice = (
+                            "Список TAR остановлен: суммарный распакованный размер "
+                            "превышает безопасный лимит."
+                        )
+                        break
+                    size = member.size
+                    total_uncompressed += max(size, 0)
+                    date = time.strftime('%Y-%m-%d %H:%M', time.localtime(member.mtime))
+                    rows.append((member.name, f"{size:,} B", "-", date))
+                    count += 1
+        except (tarfile.TarError, EOFError) as e:
+            raise ValueError(f"Файл не является корректным TAR-архивом: {e}") from e
+
+        for row in rows:
+            self.archive_tree.insert("", tk.END, values=row)
+        return notice
 
     def copy_archive_list(self):
         """Копирует список файлов"""
@@ -13636,46 +14990,49 @@ class IBToolsTab:
     def validate_ip(self):
         """Валидирует IP адрес"""
         ip = self.ip_input.get().strip()
+        import ipaddress
 
-        import re
-        ipv4_pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
-        ipv6_pattern = r'^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$'
+        try:
+            address = ipaddress.ip_address(ip)  # строгая проверка синтаксиса и диапазонов
+        except ValueError:
+            self.ip_result_label.config(text="❌ Невалидный IP адрес")
+            return
 
-        result = ""
+        version = f"IPv{address.version}"
+        result = f"✅ Валидный {version} адрес\n"
+        if address.version == 4:
+            first_octet = int(address) >> 24
+            klass = ('A (Unicast)' if first_octet < 128 else
+                     'B (Unicast)' if first_octet < 192 else
+                     'C (Unicast)' if first_octet < 224 else
+                     'D (Multicast)' if first_octet < 240 else 'E (Reserved)')
+            result += f"Класс: {klass}\n"
 
-        if re.match(ipv4_pattern, ip):
-            octets = ip.split('.')
-            if all(0 <= int(o) <= 255 for o in octets):
-                result = "✅ Валидный IPv4 адрес\n"
-
-                # Класс адреса
-                first_octet = int(octets[0])
-                if first_octet < 128:
-                    result += "Класс: A (Unicast)\n"
-                elif first_octet < 192:
-                    result += "Класс: B (Unicast)\n"
-                elif first_octet < 224:
-                    result += "Класс: C (Unicast)\n"
-                elif first_octet < 240:
-                    result += "Класс: D (Multicast)\n"
-                else:
-                    result += "Класс: E (Reserved)\n"
-
-                # Приватный или публичный
-                if (octets[0] == '10' or
-                        (octets[0] == '172' and 16 <= int(octets[1]) <= 31) or
-                        (octets[0] == '192' and octets[1] == '168')):
-                    result += "Тип: Приватный (RFC 1918)"
-                else:
-                    result += "Тип: Публичный"
-            else:
-                result = "❌ Невалидный IPv4 адрес (octets out of range)"
-
-        elif re.match(ipv6_pattern, ip):
-            result = "✅ Валидный IPv6 адрес"
+        # is_private у ipaddress охватывает и документационные/специальные сети,
+        # поэтому для RFC1918 проверяем диапазоны отдельно.
+        rfc1918 = (address.version == 4 and any(
+            address in ipaddress.ip_network(net)
+            for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+        ))
+        if address.is_unspecified:
+            kind = 'Не указан (unspecified)'
+        elif address.is_loopback:
+            kind = 'Loopback (локальная петля)'
+        elif address.is_link_local:
+            kind = 'Link-local (канальный уровень)'
+        elif address.is_multicast:
+            kind = 'Multicast'
+        elif rfc1918:
+            kind = 'Приватный (RFC 1918)'
+        elif address.is_private:
+            kind = 'Специального назначения (не маршрутизируется в Интернете)'
+        elif address.is_reserved:
+            kind = 'Зарезервированный'
+        elif address.is_global:
+            kind = 'Публичный'
         else:
-            result = "❌ Невалидный IP адрес"
-
+            kind = 'Не публичный / специального назначения'
+        result += f"Тип: {kind}"
         self.ip_result_label.config(text=result)
 
     def convert_ip_formats(self):
@@ -13683,44 +15040,52 @@ class IBToolsTab:
         ip = self.ip_v4_input.get().strip()
 
         try:
-            octets = ip.split('.')
-            if len(octets) != 4:
-                raise ValueError("Неверный формат")
-
-            # Decimal
-            decimal = (int(octets[0]) << 24) + (int(octets[1]) << 16) + (int(octets[2]) << 8) + int(octets[3])
-
-            # Hex
+            import ipaddress
+            address = ipaddress.IPv4Address(ip)
+            octets = str(address).split('.')
+            decimal = int(address)
             hex_ip = '.'.join(f'{int(o):02X}' for o in octets)
-
-            # Binary
             binary_ip = '.'.join(f'{int(o):08b}' for o in octets)
-
             result = (f"Decimal: {decimal}\n"
                       f"Hex: {hex_ip}\n"
                       f"Binary: {binary_ip}")
-
             self.ip_converted_label.config(text=result)
-
-        except Exception as e:
-            self.ip_converted_label.config(text=f"❌ Ошибка: {str(e)}")
+        except ValueError as e:
+            self.ip_converted_label.config(text=f"❌ Ошибка: неверный IPv4 адрес ({e})")
 
     def validate_domain(self):
         """Валидирует domain имя"""
         domain = self.domain_input.get().strip()
-
-        import re
-        domain_pattern = r'^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
-
-        if re.match(domain_pattern, domain):
+        try:
+            if not domain or len(domain) > 254 or any(ch.isspace() for ch in domain):
+                raise ValueError("пустое имя, пробелы или превышена длина")
+            candidate = domain[:-1] if domain.endswith('.') else domain
+            labels = candidate.split('.')
+            if len(labels) < 2:
+                raise ValueError("нужны минимум два уровня (пример: example.com)")
+            ascii_labels = []
+            for label in labels:
+                if not label:
+                    raise ValueError("пустая метка домена")
+                encoded = label.encode('idna').decode('ascii')
+                if not 1 <= len(encoded) <= 63:
+                    raise ValueError("метка длиннее 63 символов")
+                if encoded.startswith('-') or encoded.endswith('-'):
+                    raise ValueError("метка не может начинаться или заканчиваться дефисом")
+                if any(not (ch.isalnum() or ch == '-') for ch in encoded):
+                    raise ValueError("недопустимый символ в метке")
+                ascii_labels.append(encoded)
+            ascii_domain = '.'.join(ascii_labels)
+            if len(ascii_domain) > 253:
+                raise ValueError("ASCII-форма длиннее 253 символов")
             result = f"✅ Валидный domain: {domain}\n"
             result += f"Длина: {len(domain)} символов\n"
-
-            parts = domain.split('.')
-            result += f"Количество уровней: {len(parts)}\n"
-            result += f"TLD: {parts[-1]}"
-        else:
-            result = "❌ Невалидный domain"
+            result += f"Уровней: {len(labels)}\n"
+            result += f"TLD: {labels[-1]}"
+            if ascii_domain != candidate.lower():
+                result += f"\nPunycode: {ascii_domain}"
+        except (ValueError, UnicodeError) as e:
+            result = f"❌ Невалидный domain: {e}"
 
         self.domain_result_label.config(text=result)
 
@@ -13901,10 +15266,9 @@ def check_internet_connection(timeout: int = 3) -> bool:
 
     for host, port in dns_servers:
         try:
-            socket.setdefaulttimeout(timeout)
-            socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
-            return True
-        except:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
             continue
 
     return False
@@ -13932,12 +15296,6 @@ def get_location_online(timeout: int = 5) -> Optional[Tuple[str, str]]:
             "protocol": "https"
         },
         {
-            "url": "http://ip-api.com/json/",
-            "city_key": "city",
-            "country_key": "country",
-            "protocol": "http"
-        },
-        {
             "url": "https://ipwhois.app/json/",
             "city_key": "city",
             "country_key": "country",
@@ -13952,7 +15310,10 @@ def get_location_online(timeout: int = 5) -> Optional[Tuple[str, str]]:
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
             )
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                raw = response.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError("Ответ сервиса геолокации слишком велик")
+                data = json.loads(raw.decode("utf-8"))
 
                 city = data.get(api["city_key"], "")
                 country = data.get(api["country_key"], "")
@@ -13963,8 +15324,7 @@ def get_location_online(timeout: int = 5) -> Optional[Tuple[str, str]]:
                     country = country.strip()
                     return (city, country)
 
-        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError,
-                socket.timeout, Exception):
+        except (OSError, ValueError, TypeError, UnicodeError, json.JSONDecodeError):
             # Пробуем следующий API
             continue
 
@@ -14027,7 +15387,6 @@ def get_location_offline() -> Tuple[str, str]:
             'PETT': ('Петропавловск-Камчатский', 'Россия'),
             'UTC+12': ('Петропавловск-Камчатский', 'Россия'),
             # СНГ
-            'MSK': ('Минск', 'Беларусь'),
             'ALMT': ('Алматы', 'Казахстан'),
             'QYZT': ('Астана', 'Казахстан'),
         }
@@ -14089,12 +15448,14 @@ def get_location_offline() -> Tuple[str, str]:
 # ───────────────────────────────────────────────
 # 🎯 ГИБРИДНОЕ ОПРЕДЕЛЕНИЕ (ОНЛАЙН + ОФЛАЙН)
 # ───────────────────────────────────────────────
-def get_system_location_hybrid() -> Tuple[str, str, str]:
+def get_system_location_hybrid(allow_online: bool = False) -> Tuple[str, str, str]:
     """
-    ГИБРИДНОЕ определение локации.
-    1. Проверяет наличие интернета
-    2. Если есть - использует IP-геолокацию (точно до города)
-    3. Если нет - использует системные настройки (офлайн)
+    Определяет локацию без неявных сетевых запросов.
+
+    По умолчанию используется только локальная эвристика (часовой пояс и
+    локаль). Онлайн-геолокация передаёт IP-адрес пользователя сторонним
+    сервисам, поэтому она выполняется только при явном allow_online=True.
+    Этот параметр не следует включать без отдельного согласия пользователя.
 
     Возвращает кортеж: (город, страна, метод_определения)
     """
@@ -14104,10 +15465,9 @@ def get_system_location_hybrid() -> Tuple[str, str, str]:
         if time.time() - cache_time < 3600:  # Кэш на 1 час
             return cached
 
-    # ───────────────────────────────────────────
-    # ШАГ 1: Проверка интернета
-    # ───────────────────────────────────────────
-    has_internet = check_internet_connection(timeout=3)
+    # Конфиденциальность: при запуске приложения не обращаемся к сети и не
+    # раскрываем IP сторонним сервисам геолокации.
+    has_internet = allow_online and check_internet_connection(timeout=3)
 
     # ───────────────────────────────────────────
     # ШАГ 2: Определение локации
@@ -14331,7 +15691,9 @@ class LicenseAgreementDialog:
             textvariable=self.city_var,
             width=35,
             style="TEntry",
-            state="readonly"  # Запрет ручного редактирования
+            # Локальная оценка места приблизительна — пользователь должен
+            # иметь возможность исправить её перед принятием соглашения.
+            state="normal"
         )
         city_entry.pack(side=tk.LEFT, padx=(0, 10))
 
@@ -14421,9 +15783,17 @@ class LicenseAgreementDialog:
 class SteganographyUltimatePro:
     def __init__(self):
         self.root = TkinterDnD.Tk()
+        self._closing = False
+        self._ui_queue = queue.Queue()
+        self._ui_pump_id = None
+        self._shutdown_action = None
+        self._ui_pump_id = self.root.after(50, self._drain_ui_queue)
         self.root.title(f"ØccultoNG Pro v{VERSION}")
         self.root.geometry("1200x800")
-        self.root.minsize(1000, 700)
+        # На небольших экранах/при высоком DPI не требуем окно больше доступной области.
+        min_width = min(1000, max(720, self.root.winfo_screenwidth() - 80))
+        min_height = min(700, max(540, self.root.winfo_screenheight() - 120))
+        self.root.minsize(min_width, min_height)
 
         # Инициализация менеджеров
         self.theme_manager = ThemeManager(self.root)
@@ -14451,6 +15821,9 @@ class SteganographyUltimatePro:
         self.img_path = tk.StringVar()
         self.last_progress_update_time = 0
         self.extract_img_path = tk.StringVar()
+        # Пароль стеганографии никогда не сохраняется в настройках и не пишется в логи.
+        self.stego_password = tk.StringVar()
+        self.extract_stego_password = tk.StringVar()
         self.data_type = tk.StringVar(value=self.settings.get("data_type", "text"))
         self.method_var = tk.StringVar(value=self.settings.get("method", "lsb"))
         self.compression_level = tk.IntVar(value=self.settings.get("compression_level", 9))
@@ -14481,6 +15854,8 @@ class SteganographyUltimatePro:
         self.cancel_event = threading.Event()
         self.operation_thread = None
         self.temp_extracted_file = None
+        self._pending_temp_extraction = None
+        self._temp_extraction_lock = threading.Lock()
         self.buttons_disabled = False
 
         # Toast
@@ -14564,13 +15939,7 @@ class SteganographyUltimatePro:
         return os.path.join(base_path, relative_path)
 
     def load_settings(self) -> dict:
-        try:
-            if os.path.exists(CONFIG["SETTINGS_FILE"]):
-                with open(CONFIG["SETTINGS_FILE"], 'r', encoding='utf-8') as f:
-                    return json.load(f)
-        except Exception as e:
-            print(f"Ошибка загрузки настроек: {e}")
-        return {
+        defaults = {
             "theme": "Тёмная",
             "method": "lsb",
             "data_type": "text",
@@ -14580,7 +15949,18 @@ class SteganographyUltimatePro:
             "last_save_dir": os.path.expanduser("~"),
             "show_tips": True,
             "auto_backup": True,
-            "confirm_before_exit": True}
+            "confirm_before_exit": True,
+        }
+        try:
+            if os.path.exists(CONFIG["SETTINGS_FILE"]):
+                with open(CONFIG["SETTINGS_FILE"], 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        defaults.update(loaded)
+                        return defaults
+        except Exception as e:
+            print(f"Ошибка загрузки настроек: {e}")
+        return defaults
 
     def save_settings(self) -> None:
         settings = {
@@ -14596,8 +15976,10 @@ class SteganographyUltimatePro:
             "confirm_before_exit": self.settings.get("confirm_before_exit", True),
         }
         try:
-            with open(CONFIG["SETTINGS_FILE"], 'w', encoding='utf-8') as f:
-                json.dump(settings, f, indent=2, ensure_ascii=False)
+            _atomic_write_bytes(
+                CONFIG["SETTINGS_FILE"],
+                json.dumps(settings, indent=2, ensure_ascii=False).encode("utf-8"),
+            )
         except Exception as e:
             print(f"Ошибка сохранения настроек: {e}")
 
@@ -14616,8 +15998,10 @@ class SteganographyUltimatePro:
 
     def save_history(self, history: list) -> None:
         try:
-            with open(CONFIG["HISTORY_FILE"], 'w', encoding='utf-8') as f:
-                json.dump(history, f, ensure_ascii=False, indent=2)
+            _atomic_write_bytes(
+                CONFIG["HISTORY_FILE"],
+                json.dumps(history, ensure_ascii=False, indent=2).encode("utf-8"),
+            )
         except Exception as e:
             print(f"Ошибка сохранения истории: {e}")
 
@@ -14657,6 +16041,13 @@ class SteganographyUltimatePro:
                 "info",
                 3000
             )
+        if self.plugin_manager.load_errors:
+            failed = ", ".join(self.plugin_manager.load_errors)
+            self.notification_manager.show_notification(
+                f"Не удалось загрузить плагины: {failed}",
+                "warning",
+                5000
+            )
 
     def setup_ui(self) -> None:
         # Основной фрейм
@@ -14685,6 +16076,54 @@ class SteganographyUltimatePro:
         self.create_settings_tab()
 
         self.create_toast()
+
+    def _register_scroll_area(self, canvas: tk.Canvas, frame: ttk.Frame) -> None:
+        """Регистрирует прокручиваемую область и растягивает её по ширине окна."""
+        areas = getattr(self, '_scroll_areas', [])
+        areas.append((canvas, frame))
+        self._scroll_areas = areas
+        content_window = canvas.create_window((0, 0), window=frame, anchor="nw")
+
+        def sync_width(_event=None):
+            try:
+                width = max(canvas.winfo_width(), frame.winfo_reqwidth())
+                canvas.itemconfigure(content_window, width=width)
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            except tk.TclError:
+                pass
+
+        frame.bind("<Configure>", sync_width, add="+")
+        canvas.bind("<Configure>", sync_width, add="+")
+
+    def _dispatch_mousewheel(self, event):
+        """Прокручивает только холст под курсором и никогда — поля ввода."""
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except (tk.TclError, KeyError, AttributeError):
+            widget = getattr(event, 'widget', None)
+        current = widget
+        while current is not None:
+            try:
+                widget_class = current.winfo_class()
+            except (tk.TclError, AttributeError):
+                break
+            if widget_class in {
+                'Text', 'Entry', 'TEntry', 'TCombobox', 'Combobox', 'Spinbox',
+                'TSpinbox', 'Listbox', 'Treeview', 'TTreeview',
+            }:
+                return None
+            if widget_class == 'Canvas':
+                bbox = current.bbox("all")
+                if not bbox:
+                    return None
+                steps = -1 if getattr(event, 'delta', 0) > 0 else 1
+                if getattr(event, 'state', 0) & 0x0001:
+                    current.xview_scroll(steps, "units")
+                else:
+                    current.yview_scroll(steps, "units")
+                return "break"
+            current = getattr(current, 'master', None)
+        return None
 
     def create_header(self, parent: ttk.Frame) -> None:
         header_frame = ttk.Frame(parent, style="Card.TFrame")
@@ -14736,22 +16175,13 @@ class SteganographyUltimatePro:
         # Создаем внутренний фрейм для контента
         content_frame = ttk.Frame(canvas, style="Card.TFrame")
 
-        # Настройка прокрутки
-        content_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-
-        canvas.create_window((0, 0), window=content_frame, anchor="nw")
+        # Прокручиваемая область растягивается по ширине окна
+        self._register_scroll_area(canvas, content_frame)
 
         # Размещаем элементы
         canvas.pack(side="left", fill="both", expand=True)
         v_scrollbar.pack(side="right", fill="y")
         h_scrollbar.pack(side="bottom", fill="x")
-
-        # Привязываем колесо мыши для прокрутки
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-        canvas.bind_all("<Shift-MouseWheel>", lambda e: canvas.xview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         # Создаем две колонки
         left_frame = ttk.Frame(content_frame, style="Card.TFrame")
@@ -14889,6 +16319,20 @@ class SteganographyUltimatePro:
         method_combo.pack(side=tk.LEFT, padx=5)
         method_combo.bind("<<ComboboxSelected>>", lambda e: self.update_size_info())
 
+        # Пароль шифрует и аутентифицирует встроенное сообщение (AES-256-GCM).
+        stego_password_frame = ttk.Frame(method_frame, style="Card.TFrame")
+        stego_password_frame.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(stego_password_frame, text="🔑 Пароль:", style="TLabel").pack(side=tk.LEFT)
+        self.stego_password_entry = ttk.Entry(
+            stego_password_frame, textvariable=self.stego_password, show="●", style="TEntry"
+        )
+        self.stego_password_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        ttk.Checkbutton(
+            stego_password_frame, text="Показать", style="TCheckbutton",
+            command=lambda: self.stego_password_entry.config(
+                show="" if self.stego_password_entry.cget("show") else "●")
+        ).pack(side=tk.LEFT)
+
         # Сжатие PNG
         compression_frame = ttk.Frame(method_frame, style="Card.TFrame")
         compression_frame.pack(fill=tk.X)
@@ -14953,22 +16397,13 @@ class SteganographyUltimatePro:
         # Создаем внутренний фрейм для контента
         content_frame = ttk.Frame(canvas, style="Card.TFrame")
 
-        # Настройка прокрутки
-        content_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-
-        canvas.create_window((0, 0), window=content_frame, anchor="nw")
+        # Прокручиваемая область растягивается по ширине окна
+        self._register_scroll_area(canvas, content_frame)
 
         # Размещаем элементы
         canvas.pack(side="left", fill="both", expand=True)
         v_scrollbar.pack(side="right", fill="y")
         h_scrollbar.pack(side="bottom", fill="x")
-
-        # Привязываем колесо мыши для прокрутки
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-        canvas.bind_all("<Shift-MouseWheel>", lambda e: canvas.xview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         # Создаем две колонки
         left_frame = ttk.Frame(content_frame, style="Card.TFrame")
@@ -15043,6 +16478,21 @@ class SteganographyUltimatePro:
         preview_frame.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
         self.extract_preview = ttk.Label(preview_frame)
         self.extract_preview.pack(pady=5, fill=tk.BOTH, expand=True)
+
+        # Пароль нужен для расшифровки и проверки подлинности извлечённого сообщения.
+        extract_password_frame = ttk.LabelFrame(
+            right_frame, text="🔑 Пароль извлечения", padding=10, style="Card.TLabelframe"
+        )
+        extract_password_frame.pack(fill=tk.X, pady=(0, 15))
+        self.extract_stego_password_entry = ttk.Entry(
+            extract_password_frame, textvariable=self.extract_stego_password, show="●", style="TEntry"
+        )
+        self.extract_stego_password_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        ttk.Checkbutton(
+            extract_password_frame, text="Показать", style="TCheckbutton",
+            command=lambda: self.extract_stego_password_entry.config(
+                show="" if self.extract_stego_password_entry.cget("show") else "●")
+        ).pack(side=tk.LEFT)
 
         # Правая колонка - результаты
         result_frame = ttk.LabelFrame(
@@ -15172,22 +16622,13 @@ class SteganographyUltimatePro:
         # Создаем внутренний фрейм для контента
         content_frame = ttk.Frame(canvas, style="Card.TFrame")
 
-        # Настройка прокрутки
-        content_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-
-        canvas.create_window((0, 0), window=content_frame, anchor="nw")
+        # Прокручиваемая область растягивается по ширине окна
+        self._register_scroll_area(canvas, content_frame)
 
         # Размещаем элементы
         canvas.pack(side="left", fill="both", expand=True)
         v_scrollbar.pack(side="right", fill="y")
         h_scrollbar.pack(side="bottom", fill="x")
-
-        # Привязываем колесо мыши для прокрутки
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-        canvas.bind_all("<Shift-MouseWheel>", lambda e: canvas.xview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         # Инициализируем вкладку анализа
         self.analysis_ui = AnalysisTab(content_frame, self)
@@ -15204,22 +16645,12 @@ class SteganographyUltimatePro:
         main_canvas.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
 
         scrollable_frame = ttk.Frame(main_canvas, style="Card.TFrame")
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: main_canvas.configure(scrollregion=main_canvas.bbox("all"))
-        )
-        main_canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        self._register_scroll_area(main_canvas, scrollable_frame)
 
         # Размещение элементов
         main_canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         v_scrollbar.pack(side="right", fill="y")
         h_scrollbar.pack(side="bottom", fill="x")
-
-        # Привязка колеса мыши
-        def _on_mousewheel(event):
-            main_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        main_canvas.bind_all("<MouseWheel>", _on_mousewheel)
 
         # Создаем содержимое
         self._create_encryption_content(scrollable_frame)
@@ -16113,76 +17544,32 @@ class SteganographyUltimatePro:
         help_text = """
     ⌨️ ГОРЯЧИЕ КЛАВИШИ
 
-    ОСНОВНЫЕ:
+    Глобальные сочетания (работают в главном окне вне полей ввода и модальных окон):
     • F1 - Открыть помощь
-    • Esc - Отменить текущую операцию
-    • Ctrl+Enter - Выполнить основное действие на активной вкладке
-    • Ctrl+O - Выбрать контейнер (на активной вкладке)
+    • Esc - Отменить текущую операцию (если она выполняется)
+    • Ctrl+Enter - Скрыть данные на вкладке «Скрыть», извлечь — на вкладке «Извлечь»
+    • Ctrl+O - Выбрать контейнер/файл на вкладке «Скрыть» или «Извлечь»
     • Ctrl+E - Извлечь данные
     • Ctrl+S - Сохранить извлеченные данные
     • Ctrl+L - Очистить текстовое поле
     • Ctrl+T - Переключить тему
-
-    НА ВКЛАДКЕ "СКРЫТЬ ДАННЫЕ":
     • Ctrl+1 - Выбрать метод "Классический LSB"
     • Ctrl+2 - Выбрать метод "Adaptive-Noise"
     • Ctrl+3 - Выбрать метод "Adaptive-Edge-LSB"
     • Ctrl+4 - Выбрать метод "HILL-CA"
     • Ctrl+5 - Выбрать метод "WAV LSB"
-    • Ctrl+6 - Выбрать метод "JPEG DCT"
-
-    НА ВКЛАДКЕ "ИЗВЛЕЧЬ ДАННЫЕ":
     • Ctrl+R - Обновить предпросмотр
     • Ctrl+C - Копировать извлеченные данные
     • Ctrl+H - Копировать хеш извлеченных данных
-    • Ctrl+F - Найти в извлеченных данных
-
-    НА ВКЛАДКЕ "ПАКЕТНАЯ ОБРАБОТКА" (НОВОЕ!):
-    • Ctrl+B - Переключиться на вкладку пакетной обработки
-    • Ctrl+Shift+H - Быстрый доступ к пакетному скрытию
-    • Ctrl+Shift+E - Быстрый доступ к пакетному извлечению
-    • Ctrl+Shift+A - Быстрый доступ к пакетному анализу
-    • Ctrl+Shift+C - Очистить все списки в пакетной обработке
-    • Ctrl+Shift+X - Экспорт результатов пакетной обработки
-
-    ОБЩИЕ:
+    • Ctrl+K - Перейти на вкладку шифрования
+    • Ctrl+, - Открыть настройки
     • Ctrl+Tab - Переключиться на следующую вкладку
     • Ctrl+Shift+Tab - Переключиться на предыдущую вкладку
-    • Ctrl+, - Открыть настройки
     • Ctrl+Q - Выйти из программы
-    • Ctrl+Shift+S - Открыть статистику
 
-    РАБОТА С ФАЙЛАМИ:
-    • Ctrl+N - Создать новый проект
-    • Ctrl+O - Открыть файл
-    • Ctrl+Shift+O - Открыть несколько файлов (пакетная обработка)
-    • Ctrl+W - Закрыть текущий файл
-    • Ctrl+Shift+W - Закрыть все файлы
-
-    РЕДАКТИРОВАНИЕ:
-    • Ctrl+Z - Отменить
-    • Ctrl+Y - Повторить
-    • Ctrl+X - Вырезать
-    • Ctrl+C - Копировать
-    • Ctrl+V - Вставить
-    • Ctrl+A - Выделить все
-    • Ctrl+F - Найти
-    • Ctrl+H - Заменить
-
-    ПРОСМОТР:
-    • Ctrl++ - Увеличить масштаб
-    • Ctrl+- - Уменьшить масштаб
-    • Ctrl+0 - Сбросить масштаб
-    • F11 - Полноэкранный режим
-    • Alt+Enter - Свойства файла
-
-    СИСТЕМНЫЕ:
-    • Alt+F4 - Закрыть программу
-    • Alt+Tab - Переключение между приложениями
-    • Win+D - Показать рабочий стол
-    • Win+E - Открыть проводник
-
-    💡 СОВЕТ: Горячие клавиши можно изменить в настройках программы.
+    В полях ввода и модальных диалогах глобальные сочетания не перехватывают ввод:
+    Ctrl+C/V/X/Z/Y/A и другие стандартные команды обрабатываются самим полем.
+    В модальных диалогах Esc закрывает только этот диалог.
     """
         self.display_help_text(help_text)
 
@@ -17569,7 +18956,7 @@ class SteganographyUltimatePro:
 
     def search_help(self):
         """Поиск в помощи"""
-        search_term = tk.simpledialog.askstring("Поиск", "Введите текст для поиска:")
+        search_term = simpledialog.askstring("Поиск", "Введите текст для поиска:")
         if search_term:
             content = self.help_text.get("1.0", tk.END)
             if search_term.lower() in content.lower():
@@ -17592,36 +18979,21 @@ class SteganographyUltimatePro:
             import sys
             import time
 
-            # Регистрируем шрифт с поддержкой кириллицы
+            # Используем только локальные проверенные шрифты. Автоматическая
+            # загрузка файлов из сети во время экспорта недопустима.
+            font_candidates = {
+                'win32': [
+                    os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts', 'arial.ttf'),
+                    os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts', 'segoeui.ttf'),
+                ],
+                'darwin': ['/System/Library/Fonts/PingFang.ttc'],
+            }.get(sys.platform, ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'])
+            font_path = next((path for path in font_candidates if os.path.isfile(path)), None)
             try:
-                # Пытаемся использовать шрифт из системы
-                if sys.platform.startswith('win'):
-                    font_path = 'C:/Windows/Fonts/arial.ttf'
-                elif sys.platform.startswith('darwin'):
-                    font_path = '/System/Library/Fonts/PingFang.ttc'  # Для Mac
-                else:  # Linux
-                    font_path = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
-
-                # Если шрифт не найден, используем встроенный шрифт с кириллицей
-                if not os.path.exists(font_path):
-                    # Используем шрифт из ресурсов приложения
-                    font_path = os.path.join(os.path.dirname(__file__), 'resources', 'DejaVuSans.ttf')
-                    if not os.path.exists(font_path):
-                        # Если ресурс не найден, пытаемся загрузить шрифт
-                        try:
-                            import urllib.request
-                            os.makedirs(os.path.join(os.path.dirname(__file__), 'resources'), exist_ok=True)
-                            font_path = os.path.join(os.path.dirname(__file__), 'resources', 'DejaVuSans.ttf')
-                            urllib.request.urlretrieve(
-                                'https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf',
-                                font_path
-                            )
-                        except:
-                            raise Exception("Не удалось найти шрифт с поддержкой кириллицы")
-
-                # Регистрируем шрифт
-                pdfmetrics.registerFont(TTFont('DejaVuSans', font_path))
-                font_name = 'DejaVuSans'
+                if not font_path:
+                    raise FileNotFoundError("Не найден локальный шрифт с поддержкой кириллицы")
+                pdfmetrics.registerFont(TTFont('OccultoFont', font_path))
+                font_name = 'OccultoFont'
             except Exception as e:
                 messagebox.showerror("Ошибка шрифта",
                                      f"Не удалось загрузить шрифт с кириллицей: {str(e)}\n\nУстановите шрифт DejaVu Sans или Arial в систему.")
@@ -17848,18 +19220,13 @@ class SteganographyUltimatePro:
 
         except ImportError:
             # Обработка отсутствия reportlab
-            if messagebox.askyesno("Ошибка",
-                                   "Библиотека reportlab не установлена.\n\nХотите установить её автоматически?"):
-                try:
-                    import subprocess
-                    subprocess.check_call([sys.executable, "-m", "pip", "install", "reportlab"])
-                    messagebox.showinfo("Успех",
-                                        "Библиотека reportlab успешно установлена. Попробуйте снова экспортировать PDF.")
-                    self.log_manager.add_entry("pdf_library_installed", "success", {})
-                except Exception as e:
-                    messagebox.showerror("Ошибка",
-                                         f"Не удалось установить библиотеку reportlab: {str(e)}\n\nПожалуйста, установите её вручную: pip install reportlab")
-                    self.log_manager.add_entry("pdf_library_install_failed", "error", {"error": str(e)})
+            messagebox.showerror(
+                "Ошибка",
+                "Библиотека reportlab не установлена.\n\n"
+                "Установите её из доверенного источника: pip install reportlab\n"
+                "Автоматическая установка из приложения отключена в целях безопасности."
+            )
+            self.log_manager.add_entry("pdf_library_missing", "error", {})
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось создать PDF файл: {str(e)}")
             self.log_manager.add_entry("help_export_failed", "error", {"error": str(e)})
@@ -17872,7 +19239,7 @@ class SteganographyUltimatePro:
         feedback_window.title("Обратная связь")
         feedback_window.geometry("500x300")
         feedback_window.transient(self.root)
-        feedback_window.grab_set()
+        _make_modal(feedback_window)
         feedback_window.configure(bg=self.colors["bg"])
 
         ttk.Label(
@@ -18201,6 +19568,7 @@ class SteganographyUltimatePro:
     def on_drop_extract_image(self, event: tk.Event) -> None:
         path = event.data.strip('{}')
         if os.path.isfile(path) and Utils.is_supported_container(path):
+            self._clear_extracted_result()
             self.extract_img_path.set(path)
             self.last_open_dir = os.path.dirname(path)
             self.show_toast("✅ Изображение для извлечения загружено")
@@ -18238,9 +19606,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         preview_win.minsize(400, 400)
         preview_win.resizable(True, True)
         preview_win.transient(self.root)
-        preview_win.grab_set()
-        preview_win.focus_set()
-        preview_win.bind("<Escape>", lambda e: preview_win.destroy())
+        _make_modal(preview_win)
 
         # Создаем canvas с прокруткой для большого изображения
         canvas = tk.Canvas(preview_win, bg=self.colors["bg"])
@@ -18346,6 +19712,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
             initialdir=self.last_open_dir
         )
         if path:
+            self._clear_extracted_result()
             self.extract_img_path.set(path)
             self.last_open_dir = os.path.dirname(path)
             self.update_thumbnail(path, self.extract_preview)
@@ -18822,6 +20189,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
             selectforeground="#ffffff"
         )
         self.decrypt_input.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+        self.decrypt_input.bind("<<Modified>>", self._on_decrypt_input_modified)
 
         # Пароль для дешифрования
         decrypt_password_frame = ttk.Frame(decrypt_frame, style="Card.TFrame")
@@ -18829,6 +20197,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
 
         ttk.Label(decrypt_password_frame, text="Пароль:", style="TLabel").pack(side=tk.LEFT)
         self.decrypt_password = tk.StringVar()
+        self.decrypt_password.trace_add("write", lambda *_: self._clear_decrypt_result())
         self.decrypt_password_entry = ttk.Entry(
             decrypt_password_frame,
             textvariable=self.decrypt_password,
@@ -19305,165 +20674,186 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         except:
             pass  # Не удалось определить алгоритм - игнорируем
 
-    def _start_encryption(self):
-        """Запускает шифрование данных с поддержкой всех новых алгоритмов"""
-        try:
-            algorithm = self.encrypt_algorithm.get()
+    def _crypto_task_active(self) -> bool:
+        """Возвращает True, пока фоновое шифрование/дешифрование ещё выполняется."""
+        thread = getattr(self, "_crypto_thread", None)
+        if thread is not None and not thread.is_alive():
+            self._crypto_thread = None
+        return bool(getattr(self, "_crypto_in_progress", False) or
+                    (self._crypto_thread is not None and self._crypto_thread.is_alive()))
 
-            # Получаем данные для шифрования
-            if self.encrypt_data_type.get() == "text":
-                data = self.encrypt_text_input.get("1.0", tk.END).strip().encode('utf-8')
+    def _clear_decrypt_result(self) -> None:
+        """Удаляет прежний расшифрованный секрет перед новой попыткой."""
+        self.decrypt_result_data = None
+        self.decrypt_result_type = None
+        result = getattr(self, "decrypt_result", None)
+        if result is not None:
+            result.config(state="normal")
+            result.delete("1.0", tk.END)
+            result.config(state="disabled")
+
+    def _on_decrypt_input_modified(self, _event=None) -> None:
+        """Любое изменение входных данных делает прежний результат неактуальным."""
+        if self.decrypt_input.edit_modified():
+            self.decrypt_input.edit_modified(False)
+            self._clear_decrypt_result()
+
+    def _run_crypto_job(self, work, on_success, error_title: str, error_hint: str = "", notice=None) -> None:
+        """Выполняет CPU-ёмкую криптографию в фоне; Tk меняется только в главном потоке."""
+        self._crypto_in_progress = True
+
+        def runner() -> None:
+            try:
+                result = work()
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+                self._post_to_ui(self._finish_crypto_job, None, error, on_success, error_title, error_hint, notice)
+            else:
+                self._post_to_ui(self._finish_crypto_job, result, None, on_success, error_title, error_hint, notice)
+
+        self._crypto_thread = threading.Thread(target=runner, name="occultong-crypto", daemon=True)
+        self._crypto_thread.start()
+
+    def _finish_crypto_job(self, result, error, on_success, error_title: str, error_hint: str, notice) -> None:
+        try:
+            if error is not None:
+                messagebox.showerror(error_title, f"{error}{error_hint}")
+                self.log_manager.add_entry("crypto_operation", "error", {"error": error})
+                return
+            if notice is not None:
+                dialog_name, title, text = notice
+                getattr(messagebox, dialog_name)(title, text)
+            on_success(result)
+        finally:
+            self._crypto_in_progress = False
+            self._crypto_thread = None
+
+    def _start_encryption(self):
+        """Запускает шифрование в фоне, не блокируя интерфейс на PBKDF2 и больших файлах."""
+        if self._crypto_task_active():
+            messagebox.showwarning("⏳ Операция выполняется", "Дождитесь завершения текущей криптографической операции.")
+            return
+        algorithm = self.encrypt_algorithm.get()
+        input_mode = self.encrypt_data_type.get()
+        text = self.encrypt_text_input.get("1.0", tk.END).strip() if input_mode == "text" else ""
+        file_path = self.encrypt_file_path.get() if input_mode != "text" else ""
+        password = self.encrypt_password.get()
+
+        def work():
+            if input_mode == "text":
+                data = text.encode("utf-8")
                 if not data:
                     raise ValueError("Введите текст для шифрования")
             else:
-                file_path = self.encrypt_file_path.get()
                 if not file_path or not os.path.exists(file_path):
                     raise ValueError("Выберите файл для шифрования")
-                with open(file_path, 'rb') as f:
-                    data = f.read()
+                with open(file_path, "rb") as stream:
+                    data = stream.read()
 
-            # Шифруем в зависимости от алгоритма
-            if algorithm == 'aes_256_cbc':
-                password = self.encrypt_password.get()
+            if algorithm in {
+                "aes_256_cbc", "aes_256_gcm", "aes_256_ctr", "aes_256_ofb",
+                "chacha20", "chacha20_poly1305",
+            }:
                 if not password or len(password) < 8:
-                    raise ValueError("Для AES требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_aes_cbc(data, password)
-            elif algorithm == 'aes_256_gcm':
-                password = self.encrypt_password.get()
-                if not password or len(password) < 8:
-                    raise ValueError("Для AES-GCM требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_aes_gcm(data, password)
-            elif algorithm == 'aes_256_ctr':
-                password = self.encrypt_password.get()
-                if not password or len(password) < 8:
-                    raise ValueError("Для AES-CTR требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_aes_ctr(data, password)
-            elif algorithm == 'aes_256_ofb':
-                password = self.encrypt_password.get()
-                if not password or len(password) < 8:
-                    raise ValueError("Для AES-OFB требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_aes_ofb(data, password)
-            elif algorithm == 'chacha20':
-                password = self.encrypt_password.get()
-                if not password or len(password) < 8:
-                    raise ValueError("Для ChaCha20 требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_chacha20(data, password)
-            elif algorithm == 'chacha20_poly1305':
-                password = self.encrypt_password.get()
-                if not password or len(password) < 8:
-                    raise ValueError("Для ChaCha20-Poly1305 требуется надежный пароль (минимум 8 символов)")
-                encrypted = EncryptionManager.encrypt_chacha20_poly1305(data, password)
-            elif algorithm == 'xor':
-                key = self.encrypt_password.get()
-                if not key:
+                    raise ValueError("Для надёжного шифрования требуется пароль минимум из 8 символов")
+                methods = {
+                    "aes_256_cbc": EncryptionManager.encrypt_aes_cbc,
+                    "aes_256_gcm": EncryptionManager.encrypt_aes_gcm,
+                    "aes_256_ctr": EncryptionManager.encrypt_aes_ctr,
+                    "aes_256_ofb": EncryptionManager.encrypt_aes_ofb,
+                    "chacha20": EncryptionManager.encrypt_chacha20,
+                    "chacha20_poly1305": EncryptionManager.encrypt_chacha20_poly1305,
+                }
+                encrypted = methods[algorithm](data, password)
+            elif algorithm == "xor":
+                if not password:
                     raise ValueError("Введите ключ для шифрования XOR")
-                encrypted = EncryptionManager.encrypt_xor(data, key)
-                messagebox.showwarning(
-                    "⚠️ Внимание",
-                    "XOR НЕ ЯВЛЯЕТСЯ НАДЕЖНЫМ ШИФРОВАНИЕМ!\n"
-                    "Используйте только для образовательных целей."
-                )
-            elif algorithm == 'base64':
+                encrypted = EncryptionManager.encrypt_xor(data, password)
+            elif algorithm == "base64":
                 encrypted = EncryptionManager.encrypt_base64(data)
-                messagebox.showinfo(
-                    "ℹ️ Информация",
-                    "Base64 - это кодирование, НЕ шифрование!\n"
-                    "Данные легко декодируются без пароля."
-                )
             else:
                 raise ValueError(f"Неизвестный алгоритм: {algorithm}")
+            return EncryptionManager.serialize_encrypted_data(encrypted), algorithm
 
-            # Сериализуем результат
-            serialized = EncryptionManager.serialize_encrypted_data(encrypted)
-
-            # Отображаем результат
-            self.encrypt_result.config(state='normal')
+        def on_success(result):
+            serialized, used_algorithm = result
+            self.encrypt_result.config(state="normal")
             self.encrypt_result.delete("1.0", tk.END)
             self.encrypt_result.insert("1.0", serialized)
-            self.encrypt_result.config(state='disabled')
-
+            self.encrypt_result.config(state="disabled")
             self.show_toast("✅ Шифрование успешно завершено!")
-            self.log_manager.add_entry("encryption", "success", {"algorithm": algorithm})
+            self.log_manager.add_entry("encryption", "success", {"algorithm": used_algorithm})
 
-        except Exception as e:
-            messagebox.showerror("❌ Ошибка шифрования", str(e))
-            self.log_manager.add_entry("encryption", "error", {"error": str(e)})
+        notice = None
+        if algorithm == "xor":
+            notice = ("showwarning", "⚠️ Внимание",
+                      "XOR НЕ ЯВЛЯЕТСЯ НАДЁЖНЫМ ШИФРОВАНИЕМ!\nИспользуйте только для образовательных целей.")
+        elif algorithm == "base64":
+            notice = ("showinfo", "ℹ️ Информация",
+                      "Base64 - это кодирование, НЕ шифрование!\nДанные легко декодируются без пароля.")
+        self._run_crypto_job(work, on_success, "❌ Ошибка шифрования", notice=notice)
 
     def _start_decryption(self):
-        """Запускает дешифрование данных с поддержкой всех алгоритмов"""
-        try:
-            serialized = self.decrypt_input.get("1.0", tk.END).strip()
-            if not serialized:
-                raise ValueError("Введите зашифрованные данные или загрузите файл")
+        """Запускает дешифрование в фоне; прежний результат очищается заранее."""
+        if self._crypto_task_active():
+            messagebox.showwarning("⏳ Операция выполняется", "Дождитесь завершения текущей криптографической операции.")
+            return
+        serialized = self.decrypt_input.get("1.0", tk.END).strip()
+        if not serialized:
+            messagebox.showerror("❌ Ошибка дешифрования", "Введите зашифрованные данные или загрузите файл")
+            return
+        password = self.decrypt_password.get()
+        self._clear_decrypt_result()
 
-            # Десериализуем данные
+        def work():
             encrypted_data = EncryptionManager.deserialize_encrypted_data(serialized)
-            algorithm = encrypted_data.get('algorithm', 'aes_256_cbc')
-
-            # Дешифруем в зависимости от алгоритма
-            if algorithm in ['aes_256_cbc', 'aes_256_gcm', 'aes_256_ctr', 'aes_256_ofb',
-                             'chacha20', 'chacha20_poly1305']:
-                password = self.decrypt_password.get()
+            algorithm = encrypted_data.get("algorithm", "aes_256_cbc")
+            methods = {
+                "aes_256_cbc": EncryptionManager.decrypt_aes_cbc,
+                "aes_256_gcm": EncryptionManager.decrypt_aes_gcm,
+                "aes_256_ctr": EncryptionManager.decrypt_aes_ctr,
+                "aes_256_ofb": EncryptionManager.decrypt_aes_ofb,
+                "chacha20": EncryptionManager.decrypt_chacha20,
+                "chacha20_poly1305": EncryptionManager.decrypt_chacha20_poly1305,
+            }
+            if algorithm in methods:
                 if not password:
                     raise ValueError("Введите пароль для дешифрования")
-
-                if algorithm == 'aes_256_cbc':
-                    decrypted = EncryptionManager.decrypt_aes_cbc(encrypted_data, password)
-                elif algorithm == 'aes_256_gcm':
-                    decrypted = EncryptionManager.decrypt_aes_gcm(encrypted_data, password)
-                elif algorithm == 'aes_256_ctr':
-                    decrypted = EncryptionManager.decrypt_aes_ctr(encrypted_data, password)
-                elif algorithm == 'aes_256_ofb':
-                    decrypted = EncryptionManager.decrypt_aes_ofb(encrypted_data, password)
-                elif algorithm == 'chacha20':
-                    decrypted = EncryptionManager.decrypt_chacha20(encrypted_data, password)
-                elif algorithm == 'chacha20_poly1305':
-                    decrypted = EncryptionManager.decrypt_chacha20_poly1305(encrypted_data, password)
-
-            elif algorithm == 'xor':
+                decrypted = methods[algorithm](encrypted_data, password)
+            elif algorithm == "xor":
                 decrypted = EncryptionManager.decrypt_xor(encrypted_data)
-                messagebox.showwarning(
-                    "⚠️ Внимание",
-                    "Данные расшифрованы алгоритмом XOR.\n"
-                    "XOR НЕ ЯВЛЯЕТСЯ НАДЕЖНЫМ ШИФРОВАНИЕМ!"
-                )
-
-            elif algorithm == 'base64':
+            elif algorithm == "base64":
                 decrypted = EncryptionManager.decrypt_base64(encrypted_data)
-
             else:
                 raise ValueError(f"Неизвестный или неподдерживаемый алгоритм: {algorithm}")
+            return decrypted, algorithm
 
-            # Сохраняем оригинальные данные для последующего сохранения
+        def on_success(result):
+            decrypted, used_algorithm = result
             self.decrypt_result_data = decrypted
-
-            # Отображаем результат
-            self.decrypt_result.config(state='normal')
+            self.decrypt_result.config(state="normal")
             self.decrypt_result.delete("1.0", tk.END)
-
-            # Пытаемся декодировать как текст
             try:
-                text = decrypted.decode('utf-8')
-                self.decrypt_result.insert("1.0", text)
-                self.decrypt_result_type = 'text'
+                text = decrypted.decode("utf-8")
             except UnicodeDecodeError:
-                # Если это бинарные данные, показываем информацию
                 self._display_binary_data(decrypted)
-
-            self.decrypt_result.config(state='disabled')
+                self.decrypt_result_type = "binary"
+            else:
+                self.decrypt_result.insert("1.0", text)
+                self.decrypt_result_type = "text"
+            self.decrypt_result.config(state="disabled")
+            if used_algorithm == "xor":
+                messagebox.showwarning(
+                    "⚠️ Внимание",
+                    "Данные расшифрованы алгоритмом XOR.\nXOR НЕ ЯВЛЯЕТСЯ НАДЁЖНЫМ ШИФРОВАНИЕМ!",
+                )
             self.show_toast("✅ Дешифрование успешно завершено!")
-            self.log_manager.add_entry("decryption", "success", {"algorithm": algorithm})
+            self.log_manager.add_entry("decryption", "success", {"algorithm": used_algorithm})
 
-        except Exception as e:
-            messagebox.showerror(
-                "❌ Ошибка дешифрования",
-                f"{str(e)}\n\n"
-                "Возможные причины:\n"
-                "• Неверный пароль\n"
-                "• Поврежденные данные\n"
-                "• Несовместимый алгоритм шифрования"
-            )
-            self.log_manager.add_entry("decryption", "error", {"error": str(e)})
+        self._run_crypto_job(
+            work, on_success, "❌ Ошибка дешифрования",
+            "\n\nВозможные причины:\n• Неверный пароль\n• Повреждённые данные\n• Несовместимый алгоритм шифрования",
+        )
 
     def _display_binary_data(self, data: bytes):
         """Отображает информацию о бинарных данных в поле результата"""
@@ -19623,6 +21013,10 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
             return False
 
         ext = os.path.splitext(img_path)[1].lower()
+        method = self.method_var.get()
+        if method == "jpeg_dct" and ext not in (".jpg", ".jpeg"):
+            messagebox.showerror("❌ Ошибка", "Метод JPEG DCT поддерживает только входные файлы .jpg/.jpeg.")
+            return False
         if ext == ".wav":
             # WAV: не проверяем размер изображения.
             pass
@@ -19657,308 +21051,517 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
     def start_hide(self) -> None:
         if self.buttons_disabled:
             return
-        if not self.validate_before_hide():
+        job = self._prepare_hide_job()
+        if job is None:
             return
-        self.operation_thread = threading.Thread(target=self.hide_data, daemon=True)
-        self.operation_thread.start()
-
-    def hide_data(self) -> None:
+        cancel_event = threading.Event()
+        self.cancel_event = cancel_event
+        self._active_cancel_event = cancel_event
+        job["cancel_event"] = cancel_event
+        self.set_progress_mode(True, "⏳ Подготовка данных...")
+        self.toggle_buttons(False)
         try:
-            self.set_progress_mode(True, "⏳ Подготовка данных...")
-            self.toggle_buttons(False)
-            self.cancel_event.clear()
+            self.operation_thread = threading.Thread(target=self.hide_data, args=(job,), daemon=True)
+            self.operation_thread.start()
+        except Exception as e:
+            self.set_progress_mode(False)
+            self.toggle_buttons(True)
+            messagebox.showerror("❌ Ошибка", f"Не удалось запустить операцию: {e}")
 
-            img_path = self.img_path.get()
-            if not img_path or not os.path.exists(img_path):
+    def _prepare_hide_job(self):
+        """Считывает параметры Tk в главном потоке до запуска обработчика."""
+        if not self.validate_before_hide():
+            return None
+        img_path = self.img_path.get().strip()
+        data_type = self.data_type.get()
+        text = None
+        file_path = None
+        if data_type == "text":
+            text = self.text_input.get("1.0", tk.END).strip()
+            if not text:
+                messagebox.showerror("❌ Ошибка", "Текст для скрытия не введён")
+                return None
+        else:
+            file_path = self.file_path_var.get().strip()
+            if not file_path or not os.path.isfile(file_path):
+                messagebox.showerror("❌ Ошибка", "Файл для скрытия не выбран или не существует")
+                return None
+
+        password = self.stego_password.get()
+        if not password:
+            messagebox.showerror("❌ Ошибка", "Введите пароль стеганографии. Он потребуется для извлечения данных.")
+            return None
+
+        ext = os.path.splitext(img_path)[1].lower()
+        method = self.method_var.get()
+        if ext == ".wav":
+            output = filedialog.asksaveasfilename(
+                title="💾 Сохранить аудио с данными",
+                defaultextension=".wav",
+                filetypes=[("WAV аудиофайлы", "*.wav")],
+                initialdir=self.last_save_dir
+            )
+        elif method == "jpeg_dct":
+            output = filedialog.asksaveasfilename(
+                title="💾 Сохранить JPEG с данными",
+                defaultextension=".jpg",
+                filetypes=[("JPEG изображения", "*.jpg *.jpeg")],
+                initialdir=self.last_save_dir
+            )
+        else:
+            output = filedialog.asksaveasfilename(
+                title="💾 Сохранить изображение с данными",
+                defaultextension=".png",
+                filetypes=[("PNG изображения", "*.png")],
+                initialdir=self.last_save_dir
+            )
+        if not output:
+            return None
+        if method == "jpeg_dct" and os.path.splitext(output)[1].lower() not in (".jpg", ".jpeg"):
+            messagebox.showerror("❌ Ошибка", "Для метода JPEG DCT выходной файл должен иметь расширение .jpg или .jpeg.")
+            return None
+        self.last_save_dir = os.path.dirname(output)
+        return {
+            "img_path": img_path,
+            "data_type": data_type,
+            "text": text,
+            "file_path": file_path,
+            "password": password,
+            "output": output,
+            "method": method,
+            "compression_level": self.compression_level.get(),
+            "auto_backup": bool(self.settings.get("auto_backup", True)),
+        }
+
+    def _post_to_ui(self, callback, *args) -> bool:
+        """Безопасно планирует изменение Tk-виджетов в главном цикле."""
+        if self._closing:
+            return False
+        # Единственная точка входа из рабочих потоков в Tk — очередь,
+        # которую разбирает главный поток в _drain_ui_queue.
+        self._ui_queue.put_nowait((callback, args))
+        return True
+
+    def _drain_ui_queue(self) -> None:
+        """Выполняет отложенные UI-callback'и только в главном потоке."""
+        self._ui_pump_id = None
+        if self._closing:
+            return
+        while not self._closing:
+            try:
+                callback, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(*args)
+            except tk.TclError:
+                if self._closing:
+                    return
+                traceback.print_exc()
+            except Exception:
+                traceback.print_exc()
+                try:
+                    self.log_manager.add_entry(
+                        "system_error", "error",
+                        {"error_type": "UI callback", "error_message": traceback.format_exc(limit=3)}
+                    )
+                except Exception:
+                    pass
+        if not self._closing:
+            try:
+                self._ui_pump_id = self.root.after(50, self._drain_ui_queue)
+            except tk.TclError:
+                pass
+
+    def _update_operation_progress(self, progress: float, status_text: str) -> None:
+        self.progress_var.set(progress)
+        self.status_label.config(text=status_text)
+
+    def _finish_operation(self, cancel_event=None) -> None:
+        if cancel_event is None or cancel_event is getattr(self, '_active_cancel_event', None):
+            self._active_cancel_event = None
+        self.set_progress_mode(False)
+        self.toggle_buttons(True)
+
+    def hide_data(self, job) -> None:
+        """Фоновая часть скрытия: не читает и не изменяет Tk-виджеты напрямую."""
+        try:
+            cancel_event = job.get("cancel_event") or self.cancel_event
+            img_path = job["img_path"]
+            data_type = job["data_type"]
+            output = job["output"]
+            password = job["password"]
+            method = job["method"]
+            if not os.path.isfile(img_path):
                 raise ValueError("❌ Изображение не выбрано или не существует")
-
-            if self.data_type.get() == "text":
-                text = self.text_input.get("1.0", tk.END).strip()
-                if not text:
-                    raise ValueError("❌ Текст для скрытия не введён")
-                data = text.encode('utf-8')
-                data_type = "text"
+            if data_type == "text":
+                data = job["text"].encode('utf-8')
             else:
-                file_path = self.file_path_var.get()
-                if not file_path or not os.path.exists(file_path):
+                file_path = job["file_path"]
+                if not file_path or not os.path.isfile(file_path):
                     raise ValueError("❌ Файл для скрытия не выбран или не существует")
                 with open(file_path, 'rb') as f:
                     data = f.read()
-                data_type = "file"
 
-            # Создаем резервную копию если включено
-            if self.settings.get("auto_backup", True):
+            if job["auto_backup"]:
                 backup_path = Utils.create_backup(img_path)
                 if backup_path:
-                    self.log_manager.add_entry("backup_created", "success",
-                                               {"original": img_path, "backup": backup_path})
+                    self._post_to_ui(self._record_backup_created, img_path, backup_path)
 
             ext = os.path.splitext(img_path)[1].lower()
-            if ext == ".wav":
-                output = filedialog.asksaveasfilename(
-                    title="💾 Сохранить аудио с данными",
-                    defaultextension=".wav",
-                    filetypes=[("WAV аудиофайлы", "*.wav")],
-                    initialdir=self.last_save_dir
-                )
-            else:
-                output = filedialog.asksaveasfilename(
-                    title="💾 Сохранить изображение с данными",
-                    defaultextension=".png",
-                    filetypes=[("PNG изображения", "*.png")],
-                    initialdir=self.last_save_dir
-                )
-
-            if not output:
-                self.set_progress_mode(False)
-                self.toggle_buttons(True)
-                return
-
-            self.last_save_dir = os.path.dirname(output)
-
             required_space_mb = os.path.getsize(img_path) / (1024 * 1024) * 1.1
             free_space_mb = Utils.get_free_space_mb(os.path.dirname(output) or '.')
             if free_space_mb < required_space_mb:
                 raise ValueError(
-                    f"❌ Недостаточно свободного места на диске.\
-Требуется: {Utils.format_size(required_space_mb * 1024 * 1024)}\
-Доступно: {Utils.format_size(free_space_mb * 1024 * 1024)}")
+                    f"❌ Недостаточно свободного места на диске.\n"
+                    f"Требуется: {Utils.format_size(required_space_mb * 1024 * 1024)}\n"
+                    f"Доступно: {Utils.format_size(free_space_mb * 1024 * 1024)}")
 
             start_time = time.time()
 
             def progress_callback(progress: float) -> None:
-                if self.cancel_event.is_set():
-                    raise Exception("Операция отменена пользователем")
+                if cancel_event.is_set():
+                    raise InterruptedError("Операция отменена пользователем")
                 current_time = time.time()
                 if current_time - self.last_progress_update_time < 0.1 and progress < 100:
                     return
                 self.last_progress_update_time = current_time
                 elapsed_time = current_time - start_time
                 speed = (len(data) * (progress / 100)) / elapsed_time if elapsed_time > 0 else 0
-                self.root.after(0, lambda: self.progress_var.set(progress))
-                self.root.after(0, lambda: self.status_label.config(
-                    text=f"⏳ Скрытие данных... {progress:.1f}% | Скорость: {Utils.format_size(speed)}/с"
-                ))
+                status = f"⏳ Скрытие данных... {progress:.1f}% | Скорость: {Utils.format_size(speed)}/с"
+                self._post_to_ui(self._update_operation_progress, progress, status)
 
-            method = self.method_var.get()
             ImageProcessor.hide_data(
                 img_path,
                 data,
-                "",
+                password,
                 output,
                 method=method,
-                compression_level=self.compression_level.get(),
+                compression_level=job["compression_level"],
                 progress_callback=progress_callback,
-                cancel_event=self.cancel_event
+                cancel_event=cancel_event
             )
-
-            # Записываем статистику
-            file_ext = os.path.splitext(img_path)[1].lower()
-            self.analytics_manager.record_operation("hide", True, method=method, file_type=file_ext)
-            self.log_manager.add_entry("hide", "success", {
+            details = {
                 "method": method,
                 "data_type": data_type,
                 "data_size": len(data),
                 "container": img_path,
-                "output": output
-            })
-
-            # Обновляем счетчики
-            self.operations_count += 1
-            self.operations_label.config(text=f"📊 Операций: {self.operations_count}")
-
-            def after_success():
-                messagebox.showinfo(
-                    "✅ Успех",
-                    f"🎉 Данные успешно скрыты в {'аудиофайле' if ext == '.wav' else 'изображении'}!\
-            Файл сохранён: {output}"
-                )
-                if messagebox.askyesno("📂 Открыть папку", "Открыть папку с сохраненным файлом?"):
-                    Utils.open_in_file_manager(output)
-
-            self.root.after(0, after_success)
-
+                "output": output,
+                "is_audio": ext == ".wav",
+            }
+            self._post_to_ui(self._finish_hide_success, details)
         except Exception as e:
-            if str(e) == "Операция отменена пользователем":
-                self.root.after(0, lambda: messagebox.showinfo("⛔ Отмена", "Операция скрытия данных была отменена."))
-                self.log_manager.add_entry("hide", "error", {"error": "Операция отменена пользователем"})
-            else:
-                error_msg = f"Произошла ошибка при скрытии данных:\
-{str(e)}"
-                if "too small" in str(e).lower() or "слишком мало" in str(e).lower():
-                    error_msg += "\
-💡 Возможные причины:\
-- Изображение слишком маленькое для объема данных.\
-- Выбран неверный метод скрытия."
-                    error_msg += "\
-🛠️ Решения:\
-- Используйте изображение большего размера.\
-- Попробуйте другой метод скрытия данных."
-                elif "not enough space" in str(e).lower() or "недостаточно" in str(e).lower():
-                    error_msg += "\
-💡 Возможные причины:\
-- Недостаточно свободного места на диске."
-                    error_msg += "\
-🛠️ Решения:\
-- Освободите место на диске и повторите попытку."
-                elif "file not found" in str(e).lower() or "не найден" in str(e).lower():
-                    error_msg += "\
-💡 Возможные причины:\
-- Указанный файл не существует или был перемещен."
-                    error_msg += "\
-🛠️ Решения:\
-- Проверьте путь к файлу и повторите попытку."
-
-                self.root.after(0, lambda: messagebox.showerror("❌ Ошибка", error_msg))
-                self.log_manager.add_entry("hide", "error", {"error": str(e)})
-
+            self._post_to_ui(self._finish_hide_error, str(e), isinstance(e, InterruptedError))
         finally:
-            self.set_progress_mode(False)
-            self.toggle_buttons(True)
+            self._post_to_ui(self._finish_operation, cancel_event)
+
+    def _record_backup_created(self, original: str, backup: str) -> None:
+        self.log_manager.add_entry("backup_created", "success",
+                                   {"original": original, "backup": backup})
+
+    def _finish_hide_success(self, details: dict) -> None:
+        output = details["output"]
+        self.stego_password.set("")
+        self.analytics_manager.record_operation(
+            "hide", True, method=details["method"],
+            file_type=os.path.splitext(details["container"])[1].lower())
+        self.log_manager.add_entry("hide", "success", {k: v for k, v in details.items() if k != "is_audio"})
+        self.operations_count += 1
+        self.operations_label.config(text=f"📊 Операций: {self.operations_count}")
+        messagebox.showinfo(
+            "✅ Успех",
+            f"🎉 Данные успешно скрыты в {'аудиофайле' if details['is_audio'] else 'изображении'}!\n"
+            f"Файл сохранён: {output}"
+        )
+        if messagebox.askyesno("📂 Открыть папку", "Открыть папку с сохраненным файлом?"):
+            Utils.open_in_file_manager(output)
+
+    def _finish_hide_error(self, error_text: str, was_cancelled: bool = False) -> None:
+        if was_cancelled:
+            messagebox.showinfo("⛔ Отмена", "Операция скрытия данных была отменена.")
+            self.log_manager.add_entry("hide", "error", {"error": "Операция отменена пользователем"})
+            return
+        error_msg = f"Произошла ошибка при скрытии данных:\n{error_text}"
+        lowered = error_text.lower()
+        if "too small" in lowered or "слишком мало" in lowered:
+            error_msg += (
+                "\n💡 Возможные причины:\n- Изображение слишком маленькое для объема данных.\n"
+                "- Выбран неверный метод скрытия."
+                "\n🛠️ Решения:\n- Используйте изображение большего размера.\n"
+                "- Попробуйте другой метод скрытия данных."
+            )
+        elif "not enough space" in lowered or "недостаточно" in lowered:
+            error_msg += (
+                "\n💡 Возможные причины:\n- Недостаточно свободного места на диске."
+                "\n🛠️ Решения:\n- Освободите место на диске и повторите попытку."
+            )
+        elif "file not found" in lowered or "не найден" in lowered:
+            error_msg += (
+                "\n💡 Возможные причины:\n- Указанный файл не существует или был перемещен."
+                "\n🛠️ Решения:\n- Проверьте путь к файлу и повторите попытку."
+            )
+        messagebox.showerror("❌ Ошибка", error_msg)
+        self.log_manager.add_entry("hide", "error", {"error": error_text})
+
+    def _discard_temporary_extraction(self) -> None:
+        """Удаляет только созданный приложением временный файл результата."""
+        lock = getattr(self, '_temp_extraction_lock', None) or threading.Lock()
+        self._temp_extraction_lock = lock
+        with lock:
+            paths = {getattr(self, 'temp_extracted_file', None),
+                     getattr(self, '_pending_temp_extraction', None)}
+            self.temp_extracted_file = None
+            self._pending_temp_extraction = None
+        for temp_path in paths:
+            if not temp_path or not os.path.isfile(temp_path):
+                continue
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+    def _register_pending_temp(self, path: str) -> None:
+        """Фиксирует файл до передачи в UI, чтобы закрытие окна его не потеряло."""
+        lock = getattr(self, '_temp_extraction_lock', None) or threading.Lock()
+        self._temp_extraction_lock = lock
+        with lock:
+            self._pending_temp_extraction = path
+
+    def _claim_pending_temp(self, path: str) -> bool:
+        lock = getattr(self, '_temp_extraction_lock', None) or threading.Lock()
+        self._temp_extraction_lock = lock
+        with lock:
+            if getattr(self, '_pending_temp_extraction', None) != path:
+                return False
+            self._pending_temp_extraction = None
+            return True
+
+    @staticmethod
+    def _guess_binary_extension(data: bytes) -> str:
+        signatures = (
+            (b'\x89PNG\r\n\x1a\n', '.png'),
+            (b'\xff\xd8\xff', '.jpg'),
+            (b'GIF87a', '.gif'), (b'GIF89a', '.gif'),
+            (b'BM', '.bmp'), (b'%PDF-', '.pdf'),
+            (b'PK\x03\x04', '.zip'), (b'\x1f\x8b\x08', '.gz'),
+            (b'Rar!\x1a\x07', '.rar'), (b'7z\xbc\xaf\x27\x1c', '.7z'),
+            (b'%!PS', '.ps'), (b'\x7fELF', '.elf'),
+            (b'\x00\x00\x01\x00', '.ico'), (b'ID3', '.mp3'),
+            (b'OggS', '.ogg'), (b'fLaC', '.flac'),
+            (b'SQLite format 3\x00', '.sqlite'),
+        )
+        for magic, extension in signatures:
+            if data.startswith(magic):
+                return extension
+        if len(data) >= 12 and data[:4] == b'RIFF':
+            return {b'WEBP': '.webp', b'WAVE': '.wav', b'AVI ': '.avi'}.get(data[8:12], '.bin')
+        return '.bin'
 
     def start_extract(self) -> None:
         if self.buttons_disabled:
             return
-        self.operation_thread = threading.Thread(target=self.extract_data, daemon=True)
-        self.operation_thread.start()
-
-    def extract_data(self) -> None:
+        path = self.extract_img_path.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showerror("❌ Ошибка", "Файл не выбран или не существует")
+            return
+        password = self.extract_stego_password.get()
+        if not password:
+            messagebox.showerror("❌ Ошибка", "Введите пароль стеганографии, использованный при скрытии данных.")
+            return
+        cancel_event = threading.Event()
+        self.cancel_event = cancel_event
+        self._active_cancel_event = cancel_event
+        job = {"path": path, "password": password, "cancel_event": cancel_event}
+        self._clear_extracted_result(clear_password=True)
+        self.set_progress_mode(True, "⏳ Подготовка к извлечению...")
+        self.toggle_buttons(False)
         try:
-            self.set_progress_mode(True, "⏳ Подготовка к извлечению...")
-            self.toggle_buttons(False)
-            self.cancel_event.clear()
+            self.operation_thread = threading.Thread(target=self.extract_data, args=(job,), daemon=True)
+            self.operation_thread.start()
+        except Exception as e:
+            self.set_progress_mode(False)
+            self.toggle_buttons(True)
+            messagebox.showerror("❌ Ошибка", f"Не удалось запустить операцию: {e}")
 
-            path = self.extract_img_path.get()
-            if not path or not os.path.exists(path):
+    def extract_data(self, job) -> None:
+        """Фоновая часть извлечения: UI обновляется только через главный поток."""
+        cancel_event = job.get("cancel_event") or self.cancel_event
+        try:
+            path = job["path"]
+            password = job["password"]
+            if not os.path.isfile(path):
                 raise ValueError("❌ Файл не выбран или не существует")
 
-            start_time = time.time()
-
             def progress_callback(progress, message=None):
-                if self.cancel_event.is_set():
-                    raise Exception("Операция отменена пользователем")
+                if cancel_event.is_set():
+                    raise InterruptedError("Операция отменена пользователем")
                 current_time = time.time()
                 if current_time - self.last_progress_update_time < 0.1 and progress < 100:
                     return
                 self.last_progress_update_time = current_time
-                self.root.after(0, lambda: self.progress_var.set(progress))
                 status_text = message if message else f"⏳ Извлечение данных... {progress:.1f}%"
-                self.root.after(0, lambda: self.status_label.config(text=status_text))
+                self._post_to_ui(self._update_operation_progress, progress, status_text)
 
             ext = os.path.splitext(path)[1].lower()
             if ext == ".wav":
                 extracted = ImageProcessor.extract_data(
                     path,
-                    "",
+                    password,
                     "audio_lsb",
                     progress_callback,
-                    self.cancel_event
+                    cancel_event
                 )
                 method = "audio_lsb"
             else:
                 extracted = ImageProcessor.extract_data(
                     path,
-                    "",
+                    password,
                     None,
                     progress_callback,
-                    self.cancel_event
+                    cancel_event
                 )
                 method = "auto_detect"
 
-            # Пытаемся распознать как текст
+            digest = hashlib.sha256(extracted).hexdigest()
             try:
                 text = extracted.decode('utf-8')
-                self.current_extracted = ('text', text)
-                self.last_extracted_hash = hashlib.sha256(extracted).hexdigest()
-                self.root.after(0, lambda: self.result_text.config(state='normal'))
-                self.root.after(0, lambda: self.result_text.delete("1.0", tk.END))
-                self.root.after(0, lambda: self.result_text.insert("1.0", text))
-                self.root.after(0, lambda: self.result_text.config(state='disabled'))
-                self.root.after(0, lambda: self.copy_button.config(state="normal"))
-                self.root.after(0, lambda: self.save_button.config(state="normal"))
-                self.root.after(0, lambda: self.copy_hash_button.config(state="normal"))
-                self.root.after(0, lambda: self.open_file_button.config(state="disabled"))
-                self.show_toast("✅ Текст успешно извлечён")
+                self._post_to_ui(self._finish_extract_text, text, digest, method, ext, path)
             except UnicodeDecodeError:
-                with tempfile.NamedTemporaryFile(delete=False) as tmp_file:
-                    tmp_file.write(extracted)
-                    tmp_file_path = tmp_file.name
-                mime_type, encoding = mimetypes.guess_type(tmp_file_path)
-                if mime_type:
-                    ext = mimetypes.guess_extension(mime_type)
-                    if ext:
-                        new_name = tmp_file_path + ext
-                        os.rename(tmp_file_path, new_name)
-                        tmp_file_path = new_name
-                self.current_extracted = ('binary', tmp_file_path)
-                hex_hash = hashlib.sha256(extracted).hexdigest()
-                self.last_extracted_hash = hex_hash
-                self.root.after(0, lambda: self.result_text.config(state='normal'))
-                self.root.after(0, lambda: self.result_text.delete("1.0", tk.END))
-                self.root.after(0, lambda: self.result_text.insert(
-                    "1.0",
-                    f"📦 Бинарные данные: {len(extracted)} байт\
-" +
-                    f"🔑 Хеш SHA-256: {hex_hash}\
-" +
-                    f"📁 Временный файл: {tmp_file_path}"
-                ))
-                self.root.after(0, lambda: self.result_text.config(state='disabled'))
-                self.root.after(0, lambda: self.save_button.config(state="normal"))
-                self.root.after(0, lambda: self.copy_button.config(state="disabled"))
-                self.root.after(0, lambda: self.copy_hash_button.config(state="normal"))
-                self.root.after(0, lambda: self.open_file_button.config(state="normal"))
-                self.show_toast("✅ Бинарные данные извлечены")
-
-            self.save_to_history(path)
-
-            # Записываем статистику
-            file_ext = os.path.splitext(path)[1].lower()
-            self.analytics_manager.record_operation("extract", True, method=method, file_type=file_ext)
-            self.log_manager.add_entry("extract", "success", {
-                "method": method,
-                "data_size": len(extracted),
-                "container": path,
-                "data_type": "text" if isinstance(self.current_extracted[1], str) else "binary"
-            })
-
-            # Обновляем счетчики
-            self.operations_count += 1
-            self.operations_label.config(text=f"📊 Операций: {self.operations_count}")
-
-
+                tmp_file_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        delete=False, dir=_secure_temp_directory()
+                    ) as tmp_file:
+                        tmp_file_path = tmp_file.name
+                        # регистрируем ДО записи: сбой/закрытие во время записи
+                        # не оставит безымянный временный файл
+                        self._register_pending_temp(tmp_file_path)
+                        tmp_file.write(extracted)
+                    extension = self._guess_binary_extension(extracted)
+                    new_name = tmp_file_path + extension
+                    os.replace(tmp_file_path, new_name)
+                    tmp_file_path = new_name
+                    self._register_pending_temp(tmp_file_path)
+                except Exception:
+                    self._discard_temporary_extraction()
+                    raise
+                if not self._post_to_ui(
+                    self._finish_extract_binary, tmp_file_path, len(extracted),
+                    digest, method, ext, path
+                ):
+                    self._claim_pending_temp(tmp_file_path)
+                    try:
+                        os.unlink(tmp_file_path)
+                    except OSError:
+                        pass
         except Exception as e:
-            if str(e) == "Операция отменена пользователем":
-                self.root.after(0, lambda: messagebox.showinfo("⛔ Отмена", "Операция извлечения данных была отменена."))
-                self.log_manager.add_entry("extract", "error", {"error": "Операция отменена пользователем"})
-            else:
-                error_msg = f"Произошла ошибка при извлечении данных:\
-{str(e)}"
-                if "incorrect data length" in str(e).lower() or "некорректная длина данных" in str(e).lower():
-                    error_msg += "\
-💡 Возможные причины:\
-- В изображении нет скрытых данных.\
-- Использован неверный пароль (если применяется).\
-- Изображение повреждено или изменено после скрытия данных."
-                    error_msg += "\
-🛠️ Решения:\
-- Убедитесь, что вы используете правильное изображение.\
-- Проверьте правильность введенного пароля.\
-- Попробуйте извлечь данные другим методом."
-                elif "file not found" in str(e).lower() or "не найден" in str(e).lower():
-                    error_msg += "\
-💡 Возможные причины:\
-- Указанный файл не существует или был перемещен."
-                    error_msg += "\
-🛠️ Решения:\
-- Проверьте путь к файлу и повторите попытку."
-
-                self.root.after(0, lambda: messagebox.showerror("❌ Ошибка", error_msg))
-                self.log_manager.add_entry("extract", "error", {"error": str(e)})
-
+            self._post_to_ui(self._finish_extract_error, str(e), isinstance(e, InterruptedError))
         finally:
-            self.set_progress_mode(False)
-            self.toggle_buttons(True)
+            self._post_to_ui(self._finish_operation, cancel_event)
+
+    def _clear_extracted_result(self, clear_password: bool = False) -> None:
+        """Убирает прошлый результат, чтобы при ошибке не остались доступны старые секреты."""
+        self._discard_temporary_extraction()
+        self.current_extracted = None
+        self.last_extracted_hash = None
+        if getattr(self, "result_text", None) is not None:
+            self.result_text.config(state='normal')
+            self.result_text.delete("1.0", tk.END)
+            self.result_text.config(state='disabled')
+        for name in ("copy_button", "save_button", "copy_hash_button", "open_file_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                try:
+                    button.config(state="disabled")
+                except tk.TclError:
+                    pass
+        if clear_password:
+            try:
+                self.extract_stego_password.set("")
+            except tk.TclError:
+                pass
+
+    def _finish_extract_text(self, text: str, digest: str, method: str,
+                             file_ext: str, path: str) -> None:
+        self._discard_temporary_extraction()
+        self.current_extracted = ('text', text)
+        self.last_extracted_hash = digest
+        self.result_text.config(state='normal')
+        self.result_text.delete("1.0", tk.END)
+        self.result_text.insert("1.0", text)
+        self.result_text.config(state='disabled')
+        self.copy_button.config(state="normal")
+        self.save_button.config(state="normal")
+        self.copy_hash_button.config(state="normal")
+        self.open_file_button.config(state="disabled")
+        self._finish_extract_bookkeeping(method, file_ext, path, len(text.encode('utf-8')), "text")
+        self.show_toast("✅ Текст успешно извлечён")
+
+    def _finish_extract_binary(self, tmp_file_path: str, data_size: int, digest: str,
+                               method: str, file_ext: str, path: str) -> None:
+        if not self._claim_pending_temp(tmp_file_path):
+            try:
+                os.unlink(tmp_file_path)
+            except OSError:
+                pass
+            return
+        self._discard_temporary_extraction()
+        self.temp_extracted_file = tmp_file_path
+        self.current_extracted = ('binary', tmp_file_path)
+        self.last_extracted_hash = digest
+        self.result_text.config(state='normal')
+        self.result_text.delete("1.0", tk.END)
+        self.result_text.insert(
+            "1.0",
+            f"📦 Бинарные данные: {data_size} байт\n"
+            f"🔑 Хеш SHA-256: {digest}\n"
+            f"📁 Временный файл: {tmp_file_path}"
+        )
+        self.result_text.config(state='disabled')
+        self.save_button.config(state="normal")
+        self.copy_button.config(state="disabled")
+        self.copy_hash_button.config(state="normal")
+        self.open_file_button.config(state="normal")
+        self._finish_extract_bookkeeping(method, file_ext, path, data_size, "binary")
+        self.show_toast("✅ Бинарные данные извлечены")
+
+    def _finish_extract_bookkeeping(self, method: str, file_ext: str, path: str,
+                                    data_size: int, data_type: str) -> None:
+        self.extract_stego_password.set("")
+        self.save_to_history(path)
+        self.analytics_manager.record_operation("extract", True, method=method, file_type=file_ext)
+        self.log_manager.add_entry("extract", "success", {
+            "method": method,
+            "data_size": data_size,
+            "container": path,
+            "data_type": data_type
+        })
+        self.operations_count += 1
+        self.operations_label.config(text=f"📊 Операций: {self.operations_count}")
+
+    def _finish_extract_error(self, error_text: str, was_cancelled: bool = False) -> None:
+        if was_cancelled:
+            messagebox.showinfo("⛔ Отмена", "Операция извлечения данных была отменена.")
+            self.log_manager.add_entry("extract", "error", {"error": "Операция отменена пользователем"})
+            return
+        error_msg = f"Произошла ошибка при извлечении данных:\n{error_text}"
+        lowered = error_text.lower()
+        if "incorrect data length" in lowered or "некорректная длина данных" in lowered:
+            error_msg += (
+                "\n💡 Возможные причины:\n- В изображении нет скрытых данных.\n"
+                "- Использован неверный пароль (если применяется).\n"
+                "- Изображение повреждено или изменено после скрытия данных."
+                "\n🛠️ Решения:\n- Убедитесь, что вы используете правильное изображение.\n"
+                "- Проверьте правильность введенного пароля.\n"
+                "- Попробуйте извлечь данные другим методом."
+            )
+        elif "file not found" in lowered or "не найден" in lowered:
+            error_msg += (
+                "\n💡 Возможные причины:\n- Указанный файл не существует или был перемещен."
+                "\n🛠️ Решения:\n- Проверьте путь к файлу и повторите попытку."
+            )
+        messagebox.showerror("❌ Ошибка", error_msg)
+        self.log_manager.add_entry("extract", "error", {"error": error_text})
 
     def save_extracted(self) -> None:
         if not self.current_extracted:
@@ -19973,11 +21576,14 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
                 initialdir=self.last_save_dir
             )
             if path:
-                with open(path, 'w', encoding='utf-8') as f:
-                    f.write(content)
-                self.last_save_dir = os.path.dirname(path)
-                messagebox.showinfo("✅ Сохранено", f"Текст сохранён в файл: {path}")
-                self.log_manager.add_entry("save_extracted", "success", {"file": path, "type": "text"})
+                try:
+                    _atomic_write_bytes(path, content.encode("utf-8"))
+                    self.last_save_dir = os.path.dirname(path)
+                    messagebox.showinfo("✅ Сохранено", f"Текст сохранён в файл: {path}")
+                    self.log_manager.add_entry("save_extracted", "success", {"file": path, "type": "text"})
+                except (OSError, UnicodeError) as exc:
+                    self.log_manager.add_entry("save_extracted", "error", {"file": path, "error": str(exc)})
+                    messagebox.showerror("❌ Ошибка сохранения", f"Не удалось сохранить файл:\n{exc}")
         else:
             mime_type, encoding = mimetypes.guess_type(content)
             default_ext = ".bin"
@@ -19995,10 +21601,15 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
                 initialdir=self.last_save_dir
             )
             if path:
-                shutil.copy(content, path)
-                self.last_save_dir = os.path.dirname(path)
-                messagebox.showinfo("✅ Сохранено", f"Данные сохранены в файл: {path}")
-                self.log_manager.add_entry("save_extracted", "success", {"file": path, "type": "binary"})
+                try:
+                    if os.path.abspath(content) != os.path.abspath(path):
+                        shutil.copy(content, path)
+                    self.last_save_dir = os.path.dirname(path)
+                    messagebox.showinfo("✅ Сохранено", f"Данные сохранены в файл: {path}")
+                    self.log_manager.add_entry("save_extracted", "success", {"file": path, "type": "binary"})
+                except OSError as exc:
+                    self.log_manager.add_entry("save_extracted", "error", {"file": path, "error": str(exc)})
+                    messagebox.showerror("❌ Ошибка сохранения", f"Не удалось сохранить данные:\n{exc}")
 
     def copy_extracted(self) -> None:
         if not self.current_extracted:
@@ -20095,7 +21706,32 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
             self.reset_settings_button.config(state=state)
 
     def cancel_operation(self) -> None:
-        self.cancel_event.set()
+        cancelled = False
+        active = getattr(self, "_active_cancel_event", None)
+        thread = getattr(self, "operation_thread", None)
+        if active is not None and thread is not None and thread.is_alive():
+            active.set()
+            cancelled = True
+        analysis = getattr(self, "analysis_ui", None)
+        if analysis is not None:
+            analysis_thread = getattr(analysis, "analysis_thread", None)
+            analysis_event = getattr(analysis, "cancel_event", None)
+            if analysis_event is not None and analysis_thread is not None and analysis_thread.is_alive():
+                analysis_event.set()
+                cancelled = True
+        batch = getattr(self, "batch_ui", None)
+        if batch is not None:
+            batch_processor = getattr(batch, "batch_processor", None)
+            batch_thread = getattr(batch, "_batch_thread", None)
+            batch_event = getattr(batch, "_batch_cancel_event", None)
+            if batch_event is not None and batch_thread is not None and batch_thread.is_alive():
+                batch_event.set()
+                cancelled = True
+            if batch_processor is not None and batch_thread is not None and batch_thread.is_alive():
+                batch_processor.cancel_processing()
+                cancelled = True
+        if not cancelled:
+            return
         self.status_label.config(text="⛔ Отмена операции...")
         self.status_indicator.config(fg=self.colors["error"])
         self.log_manager.add_entry("operation_cancelled", "info", {})
@@ -20159,6 +21795,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         if idx < len(self.history):
             path = self.history[idx]
             if os.path.exists(path):
+                self._clear_extracted_result()
                 self.extract_img_path.set(path)
                 self.update_thumbnail(path, self.extract_preview)
             else:
@@ -20235,15 +21872,12 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
                     os.remove(CONFIG["SETTINGS_FILE"])
                 if os.path.exists(CONFIG["HISTORY_FILE"]):
                     os.remove(CONFIG["HISTORY_FILE"])
-                if hasattr(self, 'temp_extracted_file') and self.temp_extracted_file and os.path.exists(
-                        self.temp_extracted_file.name):
-                    os.unlink(self.temp_extracted_file.name)
                 messagebox.showinfo(
                     "🔄 Сброс настроек",
                     "Настройки сброшены. Программа будет закрыта."
                 )
                 self.log_manager.add_entry("settings_reset", "success", {})
-                self.root.destroy()
+                self._begin_shutdown(save_settings=False)
             except Exception as e:
                 messagebox.showerror("❌ Ошибка", f"Не удалось сбросить настройки: {e}")
 
@@ -20652,7 +22286,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         analysis_window.title("📊 Анализ данных")
         analysis_window.geometry("600x500")
         analysis_window.transient(self.root)
-        analysis_window.grab_set()
+        _make_modal(analysis_window)
 
         text_area = scrolledtext.ScrolledText(
             analysis_window,
@@ -20700,7 +22334,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         template_window.title("📝 Шаблоны текста")
         template_window.geometry("500x400")
         template_window.transient(self.root)
-        template_window.grab_set()
+        _make_modal(template_window)
 
         ttk.Label(
             template_window,
@@ -20767,9 +22401,36 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
             command=template_window.destroy
         ).pack(side=tk.LEFT, padx=5)
 
+    def _restore_window_geometry(self) -> None:
+        """Восстанавливает сохранённый размер, не оставляя окно вне экрана."""
+        geometry = self.settings.get("window_size")
+        if not isinstance(geometry, str):
+            return
+        match = re.fullmatch(r"(\d{1,5})x(\d{1,5})(?:([+-]\d+)([+-]\d+))?", geometry.strip())
+        if not match:
+            return
+        min_width, min_height = self.root.minsize()
+        screen_width = max(1, self.root.winfo_screenwidth())
+        screen_height = max(1, self.root.winfo_screenheight())
+        width = min(max(int(match.group(1)), min_width), max(min_width, screen_width))
+        height = min(max(int(match.group(2)), min_height), max(min_height, screen_height - 80))
+
+        def absolute_position(raw, screen, size):
+            value = int(raw)
+            # В Tk отрицательная координата задаёт отступ от правого/нижнего края.
+            if raw.startswith("-"):
+                value = screen - size + value
+            return max(0, min(value, max(0, screen - size)))
+
+        if match.group(3) is None:
+            self.root.geometry(f"{width}x{height}")
+            return
+        x = absolute_position(match.group(3), screen_width, width)
+        y = absolute_position(match.group(4), screen_height, height)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+
     def run(self) -> None:
-        if "window_size" in self.settings:
-            self.root.geometry(self.settings["window_size"])
+        self._restore_window_geometry()
 
         if self.data_type.get() == "text":
             self.text_frame.pack(fill=tk.BOTH, expand=True)
@@ -20782,57 +22443,124 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         self.root.mainloop()
 
     def on_close(self) -> None:
+        if self._closing:
+            return
         # Показываем подтверждение если включено
         if self.settings.get("confirm_before_exit", True):
             if not messagebox.askyesno("Выход", "Вы уверены, что хотите выйти из программы?"):
                 return
+        self._begin_shutdown(save_settings=True)
 
-        # Сохраняем настройки
-        self.save_settings()
+    def _background_work_running(self) -> bool:
+        """True, пока хотя бы один фоновый обработчик может писать файл."""
+        threads = [getattr(self, "operation_thread", None)]
+        analysis_ui = getattr(self, "analysis_ui", None)
+        if analysis_ui is not None:
+            threads.append(getattr(analysis_ui, "analysis_thread", None))
+        threads.append(getattr(self, "_crypto_thread", None))
+        batch_ui = getattr(self, "batch_ui", None)
+        if batch_ui is not None:
+            threads.append(getattr(batch_ui, "_batch_thread", None))
+        return any(thread is not None and thread.is_alive() for thread in threads)
 
-        # Удаляем временные файлы
-        if hasattr(self, 'temp_extracted_file') and self.temp_extracted_file and os.path.exists(
-                self.temp_extracted_file.name):
+    def _begin_shutdown(self, save_settings: bool = True) -> None:
+        """Отменяет работу, дожидается записи файлов и только затем закрывает Tk."""
+        if self._closing:
+            return
+        self._closing = True
+        if save_settings:
+            self.save_settings()
+        active_cancel = getattr(self, "_active_cancel_event", self.cancel_event)
+        active_cancel.set()
+        self.cancel_event.set()
+        analysis_ui = getattr(self, "analysis_ui", None)
+        if analysis_ui is not None:
+            analysis_event = getattr(analysis_ui, "cancel_event", None)
+            if analysis_event is not None:
+                analysis_event.set()
+        batch_ui = getattr(self, "batch_ui", None)
+        if batch_ui is not None:
+            batch_cancel_event = getattr(batch_ui, "_batch_cancel_event", None)
+            if batch_cancel_event is not None:
+                batch_cancel_event.set()
+            batch_processor = getattr(batch_ui, "batch_processor", None)
+            if batch_processor is not None:
+                batch_processor.cancel_processing()
+        autosave_id = getattr(self, "autosave_id", None)
+        if autosave_id:
             try:
-                os.unlink(self.temp_extracted_file.name)
-            except:
+                self.root.after_cancel(autosave_id)
+            except tk.TclError:
                 pass
+            self.autosave_id = None
+        if getattr(self, "status_label", None) is not None:
+            try:
+                self.status_label.config(text="⏳ Завершение фоновых операций...")
+            except tk.TclError:
+                pass
+        self._finish_shutdown_when_idle()
 
-        # Останавливаем автосохранение
-        if self.autosave_id:
-            self.root.after_cancel(self.autosave_id)
-
-        # Закрываем все уведомления
-        if hasattr(self, 'notification_manager'):
-            self.notification_manager.clear_all()
-
-        # Закрываем окно
-        self.root.destroy()
+    def _finish_shutdown_when_idle(self) -> None:
+        if self._background_work_running():
+            try:
+                self.root.after(50, self._finish_shutdown_when_idle)
+            except tk.TclError:
+                pass
+            return
+        if hasattr(self, "notification_manager"):
+            try:
+                self.notification_manager.clear_all()
+            except tk.TclError:
+                pass
+        self._discard_temporary_extraction()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def bind_shortcuts(self) -> None:
-        self.root.bind_all("<F1>", lambda e: self.show_help())
-        self.root.bind_all("<Escape>", lambda e: self.cancel_operation())
-        self.root.bind_all("<Control-Return>", self.on_ctrl_enter)
-        self.root.bind_all("<Control-o>", self.on_ctrl_o)
-        self.root.bind_all("<Control-e>", lambda e: self.start_extract())
-        self.root.bind_all("<Control-s>", lambda e: self.save_extracted())
-        self.root.bind_all("<Control-l>", lambda e: self.clear_text())
-        self.root.bind_all("<Control-t>", self.toggle_theme)
-        self.root.bind_all("<Control-1>", lambda e: self.set_method("lsb"))
-        self.root.bind_all("<Control-2>", lambda e: self.set_method("noise"))
-        self.root.bind_all("<Control-3>", lambda e: self.set_method("aelsb"))
-        self.root.bind_all("<Control-4>", lambda e: self.set_method("hill"))
-        self.root.bind_all("<Control-5>", lambda e: self.set_method("audio_lsb"))
-        self.root.bind_all("<Control-r>",
-                           lambda e: self.update_thumbnail(self.extract_img_path.get(), self.extract_preview))
-        self.root.bind_all("<Control-c>", lambda e: self.copy_extracted())
-        self.root.bind_all("<Control-h>", lambda e: self.copy_extracted_hash())
-        self.root.bind_all("<Control-,>", lambda e: self.notebook.select(self.settings_tab))
-        self.root.bind_all("<Control-q>", lambda e: self.on_close())
-        self.root.bind_all("<Control-Tab>", self.next_tab)
-        self.root.bind_all("<Control-Shift-Tab>", self.prev_tab)
-        self.root.bind_all("<Control-k>", lambda e: self.notebook.select(self.encryption_tab))
+        """Глобальные горячие клавиши не перехватывают ввод и модальные окна."""
+        self.root.bind_all("<MouseWheel>", self._dispatch_mousewheel, add="+")
+        self.root.bind_all("<Shift-MouseWheel>", self._dispatch_mousewheel, add="+")
+        self.root.bind_all("<F1>", lambda e: self._shortcut(e, self.show_help, True))
+        self.root.bind_all("<Escape>", lambda e: self._shortcut(e, self.cancel_operation, True))
+        self.root.bind_all("<Control-Return>", lambda e: self._shortcut(e, self.on_ctrl_enter, True))
+        self.root.bind_all("<Control-o>", lambda e: self._shortcut(e, self.on_ctrl_o))
+        self.root.bind_all("<Control-e>", lambda e: self._shortcut(e, self.start_extract))
+        self.root.bind_all("<Control-s>", lambda e: self._shortcut(e, self.save_extracted))
+        self.root.bind_all("<Control-l>", lambda e: self._shortcut(e, self.clear_text))
+        self.root.bind_all("<Control-t>", lambda e: self._shortcut(e, self.toggle_theme))
+        for index, method in enumerate(("lsb", "noise", "aelsb", "hill", "audio_lsb"), 1):
+            self.root.bind_all(f"<Control-{index}>",
+                               lambda e, m=method: self._shortcut(e, lambda: self.set_method(m)))
+        self.root.bind_all("<Control-r>", lambda e: self._shortcut(
+            e, lambda: self.update_thumbnail(self.extract_img_path.get(), self.extract_preview)))
+        self.root.bind_all("<Control-c>", lambda e: self._shortcut(e, self.copy_extracted))
+        self.root.bind_all("<Control-h>", lambda e: self._shortcut(e, self.copy_extracted_hash))
+        self.root.bind_all("<Control-,>", lambda e: self._shortcut(
+            e, lambda: self.notebook.select(self.settings_tab)))
+        self.root.bind_all("<Control-q>", lambda e: self._shortcut(e, self.on_close))
+        self.root.bind_all("<Control-Tab>", lambda e: self._shortcut(e, self.next_tab))
+        self.root.bind_all("<Control-Shift-Tab>", lambda e: self._shortcut(e, self.prev_tab))
+        self.root.bind_all("<Control-k>", lambda e: self._shortcut(
+            e, lambda: self.notebook.select(self.encryption_tab)))
 
+    def _shortcut(self, event, callback, allow_in_text: bool = False):
+        """Вызывает команду только для главного окна и возвращает 'break' при обработке."""
+        try:
+            focus = self.root.focus_get()
+            if focus is not None and focus.winfo_toplevel() is not self.root:
+                return None
+            if self.root.grab_current() is not None:
+                return None
+            if not allow_in_text and focus is not None:
+                if focus.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "TSpinbox",
+                                           "Listbox", "Treeview", "Spinbox"}:
+                    return None
+        except (tk.TclError, KeyError):
+            pass
+        callback()
+        return "break"
     def toggle_theme(self, event=None):
         """Переключает между темной и светлой темой"""
         current_theme = self.theme_manager.current_theme
@@ -20866,8 +22594,8 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
                 self.start_hide()
             elif current == 1:
                 self.start_extract()
-        except:
-            pass
+        except (tk.TclError, AttributeError) as exc:
+            self.log_manager.add_entry("shortcut", "error", {"action": "ctrl_enter", "error": str(exc)})
 
     def on_ctrl_o(self, event=None):
         try:
@@ -20876,22 +22604,22 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
                 self.select_image()
             elif current == 1:
                 self.select_extract_image()
-        except:
-            pass
+        except (tk.TclError, AttributeError) as exc:
+            self.log_manager.add_entry("shortcut", "error", {"action": "ctrl_o", "error": str(exc)})
 
     def clear_text(self) -> None:
         try:
             self.text_input.delete("1.0", tk.END)
             self.update_size_info()
-        except:
-            pass
+        except tk.TclError:
+            return
 
     def paste_text(self) -> None:
         try:
             self.text_input.insert(tk.INSERT, self.root.clipboard_get())
             self.update_size_info()
-        except:
-            pass
+        except tk.TclError:
+            self.show_toast("Буфер обмена пуст или недоступен")
 
     def install_context_menus(self) -> None:
         # Контекстное меню для текстового ввода
@@ -20956,7 +22684,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         find_window.title("Поиск")
         find_window.geometry("300x100")
         find_window.transient(self.root)
-        find_window.grab_set()
+        _make_modal(find_window)
 
         ttk.Label(find_window, text="Найти:").pack(pady=(10, 0))
 
@@ -20989,7 +22717,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         replace_window.title("Замена")
         replace_window.geometry("300x150")
         replace_window.transient(self.root)
-        replace_window.grab_set()
+        _make_modal(replace_window)
 
         ttk.Label(replace_window, text="Найти:").pack(pady=(5, 0))
         find_var = tk.StringVar()
@@ -21031,7 +22759,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
         find_window.title("Поиск в результатах")
         find_window.geometry("300x100")
         find_window.transient(self.root)
-        find_window.grab_set()
+        _make_modal(find_window)
 
         ttk.Label(find_window, text="Найти:").pack(pady=(10, 0))
 
@@ -21105,6 +22833,7 @@ PNG, BMP, TIFF, TGA, JPG, JPEG, WAV"
 
 
 if __name__ == "__main__":
+    _cleanup_stale_temp_files()
     app = SteganographyUltimatePro()
     if hasattr(app, 'root') and app.root.winfo_exists():
         app.run()

@@ -4,16 +4,26 @@
 
 [![GitHub Stars](https://img.shields.io/github/stars/Proffessor2008/-ccultoNG?style=for-the-badge&logo=github)](https://github.com/Proffessor2008/-ccultoNG)
 [![License](https://img.shields.io/badge/license-Commercial%20%2F%20Community-blue?style=for-the-badge)](https://github.com/Proffessor2008/-ccultoNG/blob/main/Community%20License%20(Free))
-[![Version](https://img.shields.io/badge/version-2.6.1-007bff?style=for-the-badge)](https://github.com/Proffessor2008/-ccultoNG/releases)
+[![Version](https://img.shields.io/badge/version-3.0.0-007bff?style=for-the-badge)](https://github.com/Proffessor2008/-ccultoNG/releases)
 
 **Officially registered with Rospatent** (Certificate No. 2025693797)  
-**Author**: MustaNG | **Build Date**: 2026-02-28
+**Author**: MustaNG | **Build Date**: 2026-12-27
 
 ## 📌 Description
 
 ØccultoNG Pro is a **professional-grade steganography toolkit** designed for secure data hiding within images and audio files. This application provides a balanced approach between **maximum data capacity**, **stealthiness against detection**, and **error resilience**, making it suitable for both educational and professional use cases.
 
-The tool features a **modern UI** with drag-and-drop functionality, real-time analytics, and multiple advanced steganographic methods to suit various security requirements. It includes comprehensive **integrity verification** (CRC32 + Hamming codes) and **password protection** (PBKDF2-SHA256) for secure data hiding.
+The tool features a **modern UI** with drag-and-drop functionality, real-time analytics, and multiple advanced steganographic methods to suit various security requirements. Version 3.0.0 protects every new image, JPEG-DCT and WAV payload with **AES-256-GCM**, a random salt/nonce and **PBKDF2-HMAC-SHA256** (300,000 iterations). The authenticated container also carries legacy CRC32 + Hamming-compatible framing. The Encryption tab uses 600,000 PBKDF2 iterations and Encrypt-then-MAC for non-AEAD modes. See [the audit report](AUDIT_REPORT_RU.md) for the exact guarantees, migration notes and remaining limitations.
+
+**NEW in v3.0.0:** a second security/reliability audit round: more accurate file analysis, stricter untrusted-input parsing, corrected InfoSec calculations, asynchronous encryption UI, safer modal/shortcut handling, atomic settings/result saves and tracked temporary files. Details are in **Audit release 3.0.0** below.
+
+## 🇷🇺 Документация на русском языке
+
+Полная документация релиза 3.0.0 полностью на русском языке:
+
+- **[Руководство пользователя](РУКОВОДСТВО_ПОЛЬЗОВАТЕЛЯ_RU.md)** — пошаговая работа со всеми девятью вкладками, сценарии, горячие клавиши, безопасность, типичные ошибки и диагностика.
+- **[Библия программы](БИБЛИЯ_ПРОГРАММЫ_RU.md)** — архитектура, классы, форматы ONG2 и `.ongcrypt`, алгоритмы, модель угроз, тестирование, сборка EXE и правила сопровождения.
+- **[Отчёт об аудите](AUDIT_REPORT_RU.md)** — найденные дефекты, внесённые исправления, доказательства тестирования и остаточные ограничения.
 
 **NEW in v2.5.1**: Integrated **InfoSec Tools** module with hash calculators, password generators, file signature validators, encoding converters, and professional metadata extraction for digital forensics workflows.
 
@@ -47,12 +57,11 @@ Advanced steganalysis module with 15+ statistical tests for detecting hidden dat
 - **Multi-tab interface** for hiding, extracting, batch processing, analytics, encryption, and **InfoSec tools**
 
 ### 🔒 Security & Data Integrity
-- **PBKDF2-SHA256** with 100,000 iterations for password protection
-- **CRC32 + Hamming(7,3)** for data integrity verification and error correction
-- **Base64 encoding** for password compatibility
-- **Random salt** (16 bytes) for each password
-- **Automatic detection** of data corruption and errors
-- **Multiple encryption layers** for sensitive data
+- **AES-256-GCM** for new steganography payloads (LSB, noise, AELSB, HILL, JPEG-DCT and WAV)
+- **PBKDF2-HMAC-SHA256** with a random 16-byte salt and 300,000 iterations for steganography payloads
+- **Method binding** through GCM additional authenticated data; the password is mandatory and a wrong password or modified payload is rejected
+- **Legacy framing compatibility** (CRC32 + Hamming-era headers) only inside the authenticated ONG2 payload; CRC alone is not treated as an authenticity check
+- **Explicit format cut-off** for steganography: unauthenticated legacy payloads are not silently accepted
 
 ### 🔍 Advanced Steganalysis
 - **15+ statistical detection tests** for comprehensive analysis:
@@ -87,7 +96,7 @@ Advanced steganalysis module with 15+ statistical tests for detecting hidden dat
 - **7 cryptographic algorithms**: AES-256 GCM/CBC/CTR/OFB, ChaCha20-Poly1305, ChaCha20, XOR (educational), Base64
 - **PBKDF2-HMAC-SHA256** with 600,000 iterations for key derivation
 - **Proprietary .ongcrypt format** with automatic detection and metadata
-- **Memory-safe key handling** with zeroization after use
+- **Explicit cleanup of password variables after use**; Python does not guarantee physical zeroization of immutable strings or copies inside the interpreter/native libraries
 - **Dual-layer security**: Encrypt data first, then hide via steganography
 
 # 🛡️ InfoSec Tools Module (UPDATED in v2.6.1)
@@ -269,11 +278,14 @@ Scenario: Audit 50 email attachments for file type spoofing.
 
 ## 🔐 Security & Privacy Guarantees
 
-✅ **100% offline operation** - No data leaves your machine  
-✅ **No telemetry or analytics** - Your usage is never tracked  
-✅ **Read-only analysis** - Files are never modified during inspection  
-✅ **Memory-safe handling** - Sensitive data (passwords, keys) is zeroized after use  
-✅ **Open algorithms** - All cryptographic methods use well-vetted, standard libraries  
+✅ **Local by default** - Steganography, encryption, hashing, file inspection and analysis run on your machine; application startup does not probe the network or look up your IP  
+✅ **No telemetry** - The application does not include usage analytics or tracking  
+✅ **Read-only inspection** - Files are not modified by analyzers; repair/report actions must be invoked explicitly  
+✅ **Best-effort key hygiene** - Sensitive variables are cleared where Python allows it; Python cannot guarantee secure wiping of immutable objects or memory held by the runtime  
+✅ **Standard cryptography** - AES-GCM, ChaCha20-Poly1305, PBKDF2 and HMAC come from maintained libraries (`pycryptodome` and the standard library)  
+
+> ⚠️ **Network boundary:** External links (GitHub, feedback form, e-mail) open in your browser only after an explicit click. The optional IP-geolocation helper is disabled by default; if a caller explicitly enables it, it contacts `ipapi.co` and falls back to `ipwhois.app`, which necessarily reveals your IP to those third parties. The license dialog uses a local, editable estimate instead.  
+> ⚠️ **Steganography is not invisibility:** Statistical detection, re-encoding, cropping and lossy conversion can destroy or expose hidden data. LSB/XOR/Base64 are educational and are not suitable as the sole protection for secrets.
 
 > ℹ️ **Note**: InfoSec Tools are designed to *assist* security workflows - not replace professional judgment. Always corroborate findings with additional tools and expert review.
 
@@ -337,10 +349,12 @@ This integrated approach enables end-to-end secure communication and thorough in
 ## 📦 Installation
 
 ### Requirements
-- Python 3.8 or higher
-- 4GB RAM (for large files and analysis)
-- Windows 10+, macOS 10.14+, or Linux (any distribution)
-- **Additional dependencies for analysis**: `scipy`, `scikit-image`, `PyWavelets`
+- Python 3.10+ (tested with CPython 3.13 on Windows 11)
+- 4 GB RAM recommended (large files and spectral/statistical analysis)
+- Windows 10+ is the packaged target; the Python source is intended to be portable
+- **Runtime dependencies**: `requirements.txt` installs NumPy, OpenCV, Pillow, SciPy, Matplotlib, Numba, `tkinterdnd2` and PyCryptodome
+- **Optional development dependencies**: `requirements-dev.txt` adds pytest, Ruff and PyInstaller
+- Tk/Tcl must be available (bundled with the Windows Python installer)
 
 ### Steps
 ```bash
@@ -362,6 +376,19 @@ pip install -r requirements.txt
 
 # Run the application
 python stegoproexp.py
+```
+
+### Build the Windows executable
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m PyInstaller --noconfirm --clean --onefile --windowed --runtime-tmpdir OccultoRuntime --name OccultoNG.3.0.0 stegoproexp.py
+```
+
+`OccultoRuntime` is a relative extraction cache for the one-file bootloader. Launch the EXE from a writable folder (Explorer does this when you double-click it); the folder is normally removed after a clean exit. If the system TEMP is blocked by a security policy, this local cache keeps the application startable. Avoid running the EXE from a read-only directory.
+
+The EXE is a GUI build. The audit-tested source distribution is the authoritative way to run the regression suite:
+```powershell
+python -m pytest -q
 ```
 
 ## 🚀 Quick Start
@@ -704,7 +731,8 @@ stegoproexp/
 ### 🔐 Encryption Integration
 - Encrypt data before steganographic hiding for dual-layer security
 - Support for modern AEAD ciphers (AES-GCM, ChaCha20-Poly1305)
-- Memory-safe key handling with automatic zeroization
+- Encrypt-then-MAC (HMAC-SHA256) for CBC/CTR/OFB/ChaCha20; XOR and Base64 are explicitly marked as educational/non-encryption
+- Best-effort key hygiene; Python does not promise secure memory wiping
 - Proprietary `.ongcrypt` format for reliable file identification
 
 ### 🛡️ InfoSec Tools Integration
@@ -758,16 +786,16 @@ A:
 **Q: Will my data survive image editing?**  
 A: It depends on the method:
 - LSB: ❌ Will be destroyed after crop/resize/compression
-- HILL-CA: ✅ Will survive moderate JPEG compression
-- JPEG DCT: ✅ Will survive saving as JPEG (within quality limits)
-- AELSB: ✅ Errors will be corrected with Hamming codes (limited resilience)
+- HILL-CA: ❌ Spatial LSB-based method; crop, resize, filters or JPEG recompression will destroy the payload
+- JPEG DCT: ⚠️ Designed for the JPEG written by this tool and should be kept unchanged; recompression, resizing, cropping or other edits can destroy the QIM bits
+- AELSB: ⚠️ Hamming codes correct limited isolated bit errors; they do not make the payload survive ordinary image editing or recompression
 
 **Q: 🔍 How reliable is the steganalysis module?**  
-A: The module uses **15+ independent statistical tests** with cross-validation:
-- High confidence (>85% suspicion): Strong indicator of steganography (false positive rate < 5%)
-- Medium confidence (55-85%): Requires manual verification or comparison with original
-- Low confidence (<40%): Likely clean file, but not guaranteed (advanced methods may evade detection)
-- **Note**: No steganalysis tool is 100% accurate - always combine with other verification methods
+A: The module combines multiple statistical tests and visualizations. Scores are **heuristic and probabilistic**, not calibrated proof of steganography or a guaranteed false-positive rate:
+- High suspicion: inspect the evidence and compare with a clean reference file
+- Medium suspicion: requires manual verification or comparison with the original
+- Low suspicion: does not guarantee a clean file; advanced methods may evade detection
+- **Note**: No steganalysis tool is 100% accurate — always combine, where possible, with controlled re-encoding/known-original comparison and specialist tools
 
 **Q: 🔍 What does the Ker's Pair Analysis (α-metric) mean?**  
 A: This advanced test detects LSB steganography by analyzing pixel pair distributions:
@@ -821,12 +849,12 @@ A: **Technically yes, but strongly discouraged**. Using unique passwords per fil
 Use a password manager to generate and store unique passwords for each encryption operation.
 
 **Q: 🛡️ Are InfoSec Tools safe to use on sensitive files?**  
-A: **Yes, completely safe**:
-- All tools run locally with no network communication
-- No data is transmitted to external servers
+A: The tools are **designed to run locally and do not upload file contents automatically**:
+- The analysis and InfoSec code performs local computation; there are no automatic external API lookups for analysed files
 - Metadata extraction is read-only (no file modification)
 - Hash calculations use standard cryptographic libraries
-- Password generation uses `secrets` module (cryptographically secure RNG)
+- Password generation uses the `secrets` module (cryptographically secure RNG)
+- You remain responsible for the host: malware, a compromised Python/EXE, browser previews or user-opened external links are outside these guarantees. Never test suspicious files on a production machine
 
 **Q: 🛡️ Can I automate InfoSec Tools via script?**  
 A: The tools are designed for GUI use, but core functionality is accessible via Python imports:
@@ -889,12 +917,43 @@ For commercial use, please contact: **tudubambam@yandex.ru**
 
 <div align="center">
 
+## 🛠️ Audit release 3.0.0 (2026-12-27)
+
+Version 3.0.0 is a second, independent audit round focused on correctness, performance, reliability and UI lifecycle. The full evidence is in [AUDIT_REPORT_RU.md](AUDIT_REPORT_RU.md).
+
+- **Correctness and analysis accuracy:** fixed PE resource-directory parsing, overlap detection, string extraction, histogram/entropy calculations, archive-ratio handling, GPS extraction, Unicode decoding, file-signature matching and carving boundaries. Error and correlation calculations now use valid, finite comparisons and labels.
+- **Performance:** large archive/text/string operations are bounded, entropy and frequency calculations avoid duplicate full scans where possible, batch export uses one consistent result snapshot, and expensive cryptographic work no longer blocks the Tk event loop.
+- **Security and robustness:** untrusted XML/ZIP/TAR/PE/JPEG input is size- and count-limited; exact size/capacity checks reject truncated or oversized payloads; temporary extracted files live in the application's own user-data `tmp` directory and stale files are cleaned safely.
+- **Reliability and UI:** per-operation cancellation tokens, protected shutdown while workers are active, modal dialogs closable by Esc/close button, shortcuts disabled while typing, adaptive minimum window size, on-screen geometry restoration, stale decryption/extraction results cleared, atomic settings/history/result writes, and clear save errors.
+- **Compatibility:** ONG2 steganography containers and `.ongcrypt` v2 records produced by 2.6.2 remain readable. Unauthenticated legacy v1 encrypted records require explicit `allow_legacy=True`; legacy unauthenticated steganography payloads remain rejected.
+- **Verified build:** `OccultoNG.3.0.0.exe` (**181,980,074 bytes**) is rebuilt from the final source and documentation-accurate algorithm metadata with PyInstaller 6.22.3. SHA-256: `8fd28e870c351a0367a74b296bde27e17fa3d4199fabb34f0738ed764e968d8e`. Use the build command above to reproduce it. Keep the EXE in a writable directory because its relative one-file runtime cache is `OccultoRuntime`.
+- **Final verification (source):** `184 passed, 1 skipped, 6 warnings in 12.76s`; fatal-error Ruff selection (`E9,F63,F7,F82`) clean. The persistent skip is the outdated `test_steganography.py` import scaffold requiring an absent optional module. Final launch smoke test of the rebuilt frozen EXE observed two processes and both responsive windows — the license dialog and the main window `ØccultoNG Pro v3.0.0`; only the test processes were terminated and none remained. Full interactive dialogs and every action inside the frozen build were not automated; behavior is covered by the source tests and the launch smoke test.
+- **Russian documentation:** [руководство пользователя](РУКОВОДСТВО_ПОЛЬЗОВАТЕЛЯ_RU.md) and [библия программы](БИБЛИЯ_ПРОГРАММЫ_RU.md) added alongside the updated [отчёт об аудите](AUDIT_REPORT_RU.md). The report's section 11 records the final checksums.
+
+### Compatibility and migration notes
+
+- New steganography payloads always require a non-empty password. Existing files created with versions before 2.6.2 that lack authenticated ONG2 framing are intentionally not accepted.
+- Existing 2.6.2 v2 encrypted files remain decryptable with their original password. A checksum-only v1 record is not authenticated; pass `allow_legacy=True` only for a trusted historical file.
+- AES-CBC/CTR/OFB and ChaCha20 envelopes now carry an HMAC-SHA256 Encrypt-then-MAC tag. Tampering with the header, ciphertext, IV/nonce or salt fails verification.
+
+## 🛠️ Audit release 2.6.2 (2026-12-27)
+
+This is a security, reliability and performance hardening release; the full evidence, migration notes and residual risks are in [AUDIT_REPORT_RU.md](AUDIT_REPORT_RU.md).
+
+- **Steganography confidentiality and integrity:** new image/JPEG-DCT/WAV payloads use ONG2 (AES-256-GCM, random salt/nonce, PBKDF2-HMAC-SHA256 300,000 iterations, method-bound AAD). Empty/wrong passwords are rejected. Unauthenticated legacy payloads are refused. Capacity calculations include the security envelope.
+- **Encryption tab:** large-payload CTR/OFB/CBC output is protected with Encrypt-then-MAC (HMAC-SHA256 over canonical header and ciphertext). Legacy v1 checksum-only records are rejected by default and decrypt only with an explicit `allow_legacy=True`; a checksum is not treated as proof of authenticity. KDF salt handling, legacy-format downgrade and credential-manager issues were fixed.
+- **Reliability and UI:** batch exports now reflect actual per-file results and a snapshot of the executed operation; batch/crypto worker shutdown, UI queue handling, analysis progress, cancellation and late-callback guards were corrected. JPEG-DCT requires a real JPEG output and is auto-detected. Temporary extraction files are tracked and securely discarded.
+- **Functional repairs:** full (not 100-character) extracted-string export, real multibyte UTF-8 extraction, file-input hex/html/URL/Unicode decoding, EXIF GPS IFD extraction, and signature-carving correctness.
+- **Untrusted-input hardening:** bounded Office XML metadata, bounded archive listings (ZIP/TAR), bounded carving and fewer false-positive signatures. Expensive operations do not silently allocate unbounded memory on attacker-controlled input.
+- **Privacy:** network checks/geolocation are no longer performed automatically at startup. The license dialog uses a local estimate that the user can edit. External browsers/links and opt-in IP geolocation are disclosed in the privacy section.
+- **Docs and tests:** requirements are now accurate (Python 3.10+, no unused scikit-image/PyWavelets requirement); `requirements-dev.txt` and reproducible PyInstaller/test instructions were added. Regression coverage includes `test/test_audit_hardening.py`.
+
 ## 📞 Contact & Support
 
 **Author**: MustaNG  
 **GitHub**: [https://github.com/Proffessor2008/-ccultoNG](https://github.com/Proffessor2008/-ccultoNG)  
 **Email**: tudubambam@yandex.ru  
-**Version**: 2.6.1 (February 28, 2026)
+**Version**: 3.0.0 (December 27, 2026)
 
 ## 🙏 Support the Project
 
